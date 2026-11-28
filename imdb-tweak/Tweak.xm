@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.24-imgclean"
+#define kBuildTag @"4.25-noviewprobe"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -3130,32 +3130,7 @@ static void InstallDataWrapperAccessorHooks(void) {
 
 %end
 
-// The ground truth for "did an image reach a view": UIKit's own setter, logged
-// with a cap because a scrolling list calls it a great many times. A view that
-// only ever receives nil says the bytes never became a UIImage.
-static int gSetImageLogged = 0;
-
-%hook UIImageView
-
-- (void)setImage:(UIImage *)image {
-    // Only images a row or a poster could be: the launch chorus of 1x3 and 14x14
-    // glyphs filled the cap before the first poster was ever served.
-    CGSize s = image ? [image size] : CGSizeMake(0, 0);
-    if (DiagnosticsEnabled() && gSetImageLogged < 300 &&
-        image && s.width >= 40 && s.height >= 40) {
-        gSetImageLogged++;
-        ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
-                   @"viewimage", @"event",
-                   NSStringFromClass([self class]), @"view",
-                   NSStringFromCGSize(s), @"image",
-                   ProbeISO8601(), @"ts",
-                   [NSNumber numberWithInt:(int)getpid()], @"pid", nil]);
-    }
-    %orig;
-}
-
-%end
-
+// What the cast row is handed: keys plus the headshot URL, if any.
 %hook IMTitlePagePersonRoleWidget
 
 - (void)setWidgetData:(id)data {
