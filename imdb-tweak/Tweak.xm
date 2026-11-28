@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.25-noviewprobe"
+#define kBuildTag @"4.26-tvcast"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -2152,17 +2152,34 @@ static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut) {
     NSData *body = FetchHTTPS([NSURL URLWithString:find], 8.0, NULL, NULL, errOut);
     if (!body) return nil;
     id root = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
-    id results = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"movie_results"] : nil;
-    if (![results isKindOfClass:[NSArray class]] || ![results count]) {
-        if (errOut) *errOut = @"tmdb: no movie_result";
+    // /find answers with movie_results and tv_results side by side, and a series
+    // only ever appears under tv_results. That is why films got a cast and every
+    // series answered "tmdb: no movie_result" — tt0412142, tt11198330, tt15677150
+    // and tt8416494 in the 4.25 log — leaving the cast row empty.
+    NSString *kind = @"movie";
+    id picked = nil;
+    if ([root isKindOfClass:[NSDictionary class]]) {
+        id movies = [root objectForKey:@"movie_results"];
+        id shows = [root objectForKey:@"tv_results"];
+        if ([movies isKindOfClass:[NSArray class]] && [movies count]) {
+            picked = [movies objectAtIndex:0];
+        } else if ([shows isKindOfClass:[NSArray class]] && [shows count]) {
+            picked = [shows objectAtIndex:0];
+            kind = @"tv";
+        }
+    }
+    if (!picked) {
+        if (errOut) *errOut = @"tmdb: no movie or tv result";
         return nil;
     }
-    id movieId = [[results objectAtIndex:0] objectForKey:@"id"];
+    id movieId = [picked objectForKey:@"id"];
     if (![movieId respondsToSelector:@selector(stringValue)]) return nil;
 
+    // /tv/<id>/credits carries the same cast shape as the movie route: name,
+    // character, profile_path.
     NSString *credits = [NSString stringWithFormat:
-                         @"https://api.themoviedb.org/3/movie/%@/credits?api_key=%@",
-                         [movieId stringValue], key];
+                         @"https://api.themoviedb.org/3/%@/%@/credits?api_key=%@",
+                         kind, [movieId stringValue], key];
     NSData *cbody = FetchHTTPS([NSURL URLWithString:credits], 8.0, NULL, NULL, errOut);
     if (!cbody) return nil;
     id croot = [NSJSONSerialization JSONObjectWithData:cbody options:0 error:NULL];
