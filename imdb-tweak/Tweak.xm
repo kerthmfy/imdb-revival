@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.32-widetype"
+#define kBuildTag @"4.33-comingsoon"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -1488,6 +1488,32 @@ static BOOL IsHomepageRequest(NSURLRequest *request) {
             [path rangeOfString:@"homepage" options:NSCaseInsensitiveSearch].location != NSNotFound);
 }
 
+// The home page layout is not part of any response: the app fetches
+// ios-app-config.media-imdb.com/<version>/ipad.json.gz and caches the parsed
+// result at Library/AppConfigDict-<version>.data. Claiming the config is the
+// only way to add a widget to the page, because data.home_page.sections comes
+// from this file and not from the homepage payload.
+//
+// /ad-config/1.0/ipad.json.gz is a second file on the same host and is not ours:
+// matching on the host alone would answer the ad layout with the page layout.
+static BOOL IsAppConfigRequest(NSURLRequest *request) {
+    NSString *host = [[request.URL.host lowercaseString] copy];
+    BOOL match = [host isEqualToString:@"ios-app-config.media-imdb.com"];
+    [host release];
+    if (!match) return NO;
+    NSString *path = request.URL.path ? request.URL.path : @"";
+    if ([path hasPrefix:@"/ad-config/"]) return NO;
+    return [path hasSuffix:@"ipad.json.gz"];
+}
+
+// Rollback switch for the layout work: touch this file and the config is left
+// alone, so the app keeps its cached copy (or reaches upstream). Deliberately a
+// file and not a rebuild, because the failure mode this guards against is a
+// layout the app cannot parse, which looks like a dead home screen.
+static BOOL ConfigOff(void) {
+    return access("/Library/IMDbRevival/config-off", F_OK) == 0;
+}
+
 // The title page is rendered by the same template engine as the home page: the
 // app asks for title-auxiliary-v5b.jstl/render with tconst/region/today and
 // expects the layout from data.title_page.sections, filled per widget.
@@ -1623,6 +1649,7 @@ static NSString *RouteNameForRequest(NSURLRequest *request) {
 
     if (IsHomepageRequest(request)) return @"homepage.json";
     if (IsTitleAuxRequest(request)) return @"title-auxiliary.json";
+    if (IsAppConfigRequest(request)) return ConfigOff() ? nil : @"app-config-ipad.json";
 
     if ([path isEqualToString:@"/hello"]) return @"hello.json";
     // The title page's cast list (and the actor photos) comes from this route,
@@ -1748,6 +1775,14 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
         return JSONErrorBody([NSString stringWithFormat:@"IMDb revival: fixture %@ unreadable", name]);
     }
     if ([name isEqualToString:@"hello.json"]) {
+        *statusOut = 200;
+        return raw;
+    }
+
+    // The layout file is served byte for byte: no exp, no @jstlMeta and nothing
+    // per request. 4.33 ships the upstream file first (the rollback test), and
+    // the variant with the cs widget is swapped in on the device later.
+    if ([name isEqualToString:@"app-config-ipad.json"]) {
         *statusOut = 200;
         return raw;
     }
@@ -2723,14 +2758,16 @@ static NSArray *DeliveryModes(void) {
     BOOL claimsTemplate = [host isEqualToString:@"api.imdbws.com"] &&
                           [[request URL].path hasPrefix:@"/template/"];
     BOOL claimsImage = IsImageRequest(request);
+    BOOL claimsConfig = IsAppConfigRequest(request) && !ConfigOff();
 
-    if (claimsApp || claimsSuggests || claimsTemplate || claimsImage) {
+    if (claimsApp || claimsSuggests || claimsTemplate || claimsImage || claimsConfig) {
         // Recorded at claim time as well as at serve time: a request that is
         // claimed and then cancelled by the app never reaches startLoading, and
         // its absence would read as "the app never asked for it".
-        NSString *match = claimsTemplate ? @"api.imdbws.com/template"
+        NSString *match = claimsConfig ? @"ios-app-config"
+                       : (claimsTemplate ? @"api.imdbws.com/template"
                                          : (claimsImage ? @"ia.media-imdb.com/images"
-                                                        : (claimsApp ? @"app.imdb.com" : @"suggests"));
+                                                        : (claimsApp ? @"app.imdb.com" : @"suggests")));
         ProbeLogRequest(request, @"claim",
                         [NSDictionary dictionaryWithObject:match forKey:@"claim"]);
         return YES;
@@ -3132,10 +3169,51 @@ static void PurgeStaleURLCache(void) {
     [@"" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
 
+// The app parses the layout once and keeps it at
+// Library/AppConfigDict-<version>.data, reading that before it asks again, so a
+// new layout only appears one launch late. The marker goes in the container (the
+// app cannot write /Library) and keys on the served file's size as well as the
+// build tag, so swapping the variant in on the device purges without a rebuild.
+static void PurgeStaleAppConfig(void) {
+    NSString *caches = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches"];
+    NSString *marker = [caches stringByAppendingPathComponent:@"imdb-config-purged"];
+    NSString *served = [kRoutesDir stringByAppendingPathComponent:@"app-config-ipad.json"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:served error:NULL];
+    unsigned long long size = [[attrs objectForKey:NSFileSize] unsignedLongLongValue];
+    NSString *sig = [NSString stringWithFormat:@"%@-%llu", kBuildTag, size];
+    NSString *have = [NSString stringWithContentsOfFile:marker
+                                               encoding:NSUTF8StringEncoding
+                                                  error:NULL];
+    if ([have isEqualToString:sig]) return;
+
+    NSUInteger removed = 0;
+    NSMutableArray *dirs = [NSMutableArray arrayWithObjects:
+                            [NSHomeDirectory() stringByAppendingPathComponent:@"Library"],
+                            caches, nil];
+    for (NSString *dir in dirs) {
+        for (NSString *item in [fm contentsOfDirectoryAtPath:dir error:NULL]) {
+            if (![item hasPrefix:@"AppConfigDict"]) continue;
+            if ([fm removeItemAtPath:[dir stringByAppendingPathComponent:item] error:NULL]) removed++;
+        }
+    }
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    [d setObject:@"appconfig" forKey:@"event"];
+    [d setObject:[NSNumber numberWithUnsignedInteger:removed] forKey:@"removed"];
+    [d setObject:sig forKey:@"sig"];
+    [d setObject:marker forKey:@"marker"];
+    [d setObject:[NSNumber numberWithBool:ConfigOff()] forKey:@"config_off"];
+    [d setObject:ProbeISO8601() forKey:@"ts"];
+    ProbeEmit(d);
+    [fm createDirectoryAtPath:caches withIntermediateDirectories:YES attributes:nil error:NULL];
+    [sig writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+}
+
 %ctor {
     ProbeInit();
     NSSetUncaughtExceptionHandler(&IMDBUncaughtHandler);
     PurgeStaleURLCache();
+    PurgeStaleAppConfig();
     InstallDataWrapperAccessorHooks();
     [NSURLProtocol registerClass:[IMDBServeProtocol class]];
     LogLoadContext();
@@ -3504,6 +3582,12 @@ static void InstallDataWrapperAccessorHooks(void) {
 
 %end
 
+// App-only selectors used by the tap probes below; nothing here is a public
+// header, so they are declared rather than imported.
+@interface NSObject (IMTapProbe)
+- (id)titleForIndexPath:(id)indexPath;
+@end
+
 // The front page builds this widget from the config layout, so "is it given data"
 // and "does the payload carry data" are separate questions. Behind the same
 // marker as the rest of the deep diagnostics.
@@ -3527,6 +3611,51 @@ static void InstallDataWrapperAccessorHooks(void) {
         } else {
             [d setObject:@"nil" forKey:@"data_class"];
         }
+        ProbeEmit(d);
+    }
+    %orig;
+}
+
+// Tapping a poster requests nothing at all (measured 4.32: no title route, no
+// fullcredits after the tap), yet the handler disassembles to an unconditional
+// [cell pushControllerForTitle:title animated:YES] via IMViewControllerFactory and
+// -pushViewControllerInNextNav:animated:collection:indexPath: with collection and
+// indexPath nil. These hooks pin down where it stops. Behind their own marker so
+// the config work can be run without the accessor probe's noise.
+- (void)collectionView:(id)collectionView didSelectItemAtIndexPath:(id)indexPath {
+    if (access("/Library/IMDbRevival/taphooks", F_OK) == 0) {
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        [d setObject:@"taphook" forKey:@"event"];
+        [d setObject:@"inth.didSelect" forKey:@"where"];
+        [d setObject:ProbeISO8601() forKey:@"ts"];
+        [d setObject:[NSNumber numberWithInt:(int)getpid()] forKey:@"pid"];
+        if ([indexPath respondsToSelector:@selector(section)]) {
+            [d setObject:[NSNumber numberWithInteger:(NSInteger)[indexPath section]] forKey:@"section"];
+        }
+        if ([indexPath respondsToSelector:@selector(row)]) {
+            [d setObject:[NSNumber numberWithInteger:(NSInteger)[indexPath row]] forKey:@"row"];
+        }
+        id title = [(id)self titleForIndexPath:indexPath];
+        [d setObject:(title ? NSStringFromClass([title class]) : @"nil") forKey:@"title_class"];
+        if ([title respondsToSelector:@selector(identifier)]) {
+            id ident = [title identifier];
+            [d setObject:(ident ? [ident description] : @"nil") forKey:@"identifier"];
+        }
+        [d setObject:[NSNumber numberWithBool:
+                      [self respondsToSelector:@selector(pushControllerForTitle:animated:)]]
+              forKey:@"widget_has_push"];
+        ProbeEmit(d);
+    }
+    %orig;
+}
+
+- (void)posterInfoButtonTapped:(id)sender {
+    if (access("/Library/IMDbRevival/taphooks", F_OK) == 0) {
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        [d setObject:@"taphook" forKey:@"event"];
+        [d setObject:@"inth.posterInfo" forKey:@"where"];
+        [d setObject:ProbeISO8601() forKey:@"ts"];
+        [d setObject:[NSNumber numberWithInt:(int)getpid()] forKey:@"pid"];
         ProbeEmit(d);
     }
     %orig;
