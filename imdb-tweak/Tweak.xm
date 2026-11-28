@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.27-homepage"
+#define kBuildTag @"4.28-livehome"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -2211,6 +2211,103 @@ static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut) {
     return out;
 }
 
+static NSString *TmdbString(id root, NSString *key) {
+    if (![root isKindOfClass:[NSDictionary class]]) return nil;
+    return SuggestionString([root objectForKey:key]);
+}
+
+// The home row is "Now in Theaters", so its titles have to be what is in theaters
+// now, not the archived box-office list. TMDB's now_playing gives the current
+// films, external_ids gives each one the IMDb id the row needs to open, and the
+// per-title cache turns that id into title/year/poster — the same path a title
+// page uses, so a film already opened costs nothing here. Two requests per entry
+// on a cold cache, none once the cache holds it.
+static NSArray *gWideReleases = nil;
+
+static NSArray *LiveWideReleases(void) {
+    if (gWideReleases) return gWideReleases;
+    NSString *key = APIKey(@"TMDBAPIKey");
+    if (![key length]) return nil;
+
+    NSString *nowURL = [NSString stringWithFormat:
+        @"https://api.themoviedb.org/3/movie/now_playing?api_key=%@&region=US", key];
+    NSData *body = FetchHTTPS([NSURL URLWithString:nowURL], 8.0, NULL, NULL, NULL);
+    if (!body) return nil;
+    id root = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+    id results = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"results"] : nil;
+    if (![results isKindOfClass:[NSArray class]] || ![results count]) return nil;
+
+    NSMutableArray *out = [NSMutableArray array];
+    // Five fills a row, and every extra entry is two more requests on a cold
+    // cache: the home page must not spend its whole fetch budget on the list.
+    for (id r in results) {
+        if ([out count] >= 5) break;
+        id movieId = [r isKindOfClass:[NSDictionary class]] ? [r objectForKey:@"id"] : nil;
+        if (![movieId respondsToSelector:@selector(stringValue)]) continue;
+
+        NSString *idsURL = [NSString stringWithFormat:
+            @"https://api.themoviedb.org/3/movie/%@/external_ids?api_key=%@",
+            [movieId stringValue], key];
+        NSData *idsBody = FetchHTTPS([NSURL URLWithString:idsURL], 8.0, NULL, NULL, NULL);
+        if (!idsBody) continue;
+        id ids = [NSJSONSerialization JSONObjectWithData:idsBody options:0 error:NULL];
+        NSString *tconst = TmdbString(ids, @"imdb_id");
+        if (![tconst hasPrefix:@"tt"]) continue;
+
+        NSDictionary *info = FetchTitleInfo(tconst, NULL, NULL);
+        NSString *title = SuggestionString([info objectForKey:@"title"]);
+        if (![title length]) title = TmdbString(r, @"title");
+        if (![title length]) continue;
+        NSString *year = SuggestionString([info objectForKey:@"year"]);
+        if (![year length]) {
+            NSString *released = TmdbString(r, @"release_date");
+            if ([released length] >= 4) year = [released substringToIndex:4];
+        }
+        NSString *type = SuggestionString([info objectForKey:@"type"]);
+
+        NSMutableDictionary *e = [NSMutableDictionary dictionary];
+        [e setObject:tconst forKey:@"tconst"];
+        [e setObject:title forKey:@"title"];
+        [e setObject:(year ? year : @"") forKey:@"year"];
+        [e setObject:(type ? type : @"feature") forKey:@"type"];
+        NSString *poster = [info objectForKey:@"poster"];
+        if ([poster isKindOfClass:[NSString class]] && [poster length]) {
+            [e setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                          poster, @"url",
+                          [NSNumber numberWithInt:336], @"width",
+                          [NSNumber numberWithInt:500], @"height",
+                          nil]
+                  forKey:@"image"];
+        }
+        [out addObject:e];
+    }
+    if (![out count]) return nil;
+    gWideReleases = [out retain];
+    return gWideReleases;
+}
+
+// Swaps the fixture's archived list for the live one and leaves the rest of the
+// payload — including the @jstlMeta refresh ServeRoute already did — alone. A
+// failed lookup returns the body untouched, so the archive list is the fallback
+// rather than an empty row.
+static NSData *InjectWideReleases(NSData *body, NSInteger *countOut) {
+    NSArray *live = LiveWideReleases();
+    if (![live count] || ![body length]) return body;
+    id root = [NSJSONSerialization JSONObjectWithData:body
+                                             options:NSJSONReadingMutableContainers
+                                               error:NULL];
+    if (![root isKindOfClass:[NSMutableDictionary class]]) return body;
+    [(NSMutableDictionary *)root setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                                            @"Wide Releases", @"label",
+                                            live, @"list",
+                                            nil]
+                                    forKey:@"wideReleaseTitles"];
+    NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
+    if (!out) return body;
+    if (countOut) *countOut = [live count];
+    return out;
+}
+
 // Copies whatever OMDb could confirm over the suggestion answer.
 static void MergeInfo(NSMutableDictionary *into, NSDictionary *from) {
     if (!into || !from) return;
@@ -2408,6 +2505,7 @@ static NSArray *DeliveryModes(void) {
 - (void)runImage:(NSURLRequest *)request;
 - (void)runLiveSuggests:(NSURLRequest *)request;
 - (void)runTitleRoute:(NSURLRequest *)request;
+- (void)runHomepage:(NSURLRequest *)request;
 @end
 
 @implementation IMDBServeProtocol
@@ -2548,6 +2646,13 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         return;
     }
 
+    // The home page is mostly the fixture, but its Now in Theaters row is
+    // resolved live, so it waits on the fetch queue like the title routes do.
+    if (IsHomepageRequest(request)) {
+        [self scheduleWork:@selector(runHomepage:) withRequest:request];
+        return;
+    }
+
     // Title data: may need one live request before it can answer.
     if (IsTitleDataRoute(request)) {
         [self scheduleWork:@selector(runTitleRoute:) withRequest:request];
@@ -2629,6 +2734,32 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     [extra setObject:key forKey:@"live_url"];
     if (err) [extra setObject:err forKey:@"live_error"];
     ProbeLogRequest(request, @"serve", extra);
+
+    [self postResult:[[[IMDBProtocolResult alloc] initWithBody:body
+                                                          ctype:ctype
+                                                         status:status] autorelease]];
+}
+
+// Worker thread: the fixture envelope with the Now in Theaters list swapped for
+// the live one. Logged with the count so a row that stayed on the archive list is
+// visible as wide_releases:0 rather than an unexplained stale row.
+- (void)runHomepage:(NSURLRequest *)request {
+    NSInteger status = 200;
+    NSString *route = nil;
+    NSString *ctype = nil;
+    NSInteger live = 0;
+    NSData *body = ServeRoute(request, nil, &status, &route, &ctype);
+    body = InjectWideReleases(body, &live);
+    if (!body) body = [NSData data];
+    if (!ctype) ctype = @"application/json";
+
+    ProbeLogRequest(request, @"serve",
+                    [NSDictionary dictionaryWithObjectsAndKeys:
+                     (route ? route : @"homepage.json"), @"route",
+                     [NSNumber numberWithInteger:status], @"served_status",
+                     [NSNumber numberWithUnsignedInteger:[body length]], @"served_bytes",
+                     [NSNumber numberWithInteger:live], @"wide_releases",
+                     nil]);
 
     [self postResult:[[[IMDBProtocolResult alloc] initWithBody:body
                                                           ctype:ctype
