@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.30-wideshape"
+#define kBuildTag @"4.31-widearray"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -2382,22 +2382,19 @@ static NSArray *LiveWideReleases(void) {
 // failed lookup returns the body untouched, so the archive list is the fallback
 // rather than an empty row.
 //
-// The shape is not a guess: the app's own metadata says
-// IMHomepageResponse.wideReleaseTitles is an id<IMShowtimesInWideReleaseResource>,
-// and that protocol's single member is a read-only `NSArray *wideReleaseTitles`.
-// So the value is an object carrying the list under its own name — the same
-// pattern as the sibling key `trailers` (id<IMHomepageTrailersResource>, which
-// declares only `-trailers`). A flat {label, list} answers `-wideReleaseTitles`
-// with nil, which draws the section header and no cells: exactly the blank row
-// that 4.28 and 4.29 produced.
+// The value is a plain array. Measured with the accessor probe on (4.30): the two
+// sibling keys that are arrays resolve — IMHomepageResponse.trailers -> array(0),
+// .nativeAdArticles -> array(0) — while .wideReleaseTitles, sent as a nested
+// object, came back nil. So the accessor hands back an array-valued key and
+// answers nil for anything else, which is why {label, list} (4.27-4.29) and
+// {wideReleaseTitles: [...]} (4.30) both drew the section header and no cells.
 static NSData *InjectWideReleases(NSData *body, NSArray *live, NSInteger *countOut) {
     if (![live count] || ![body length]) return body;
     id root = [NSJSONSerialization JSONObjectWithData:body
                                              options:NSJSONReadingMutableContainers
                                                error:NULL];
     if (![root isKindOfClass:[NSMutableDictionary class]]) return body;
-    NSDictionary *resource = [NSDictionary dictionaryWithObject:live forKey:@"wideReleaseTitles"];
-    [(NSMutableDictionary *)root setObject:resource forKey:@"wideReleaseTitles"];
+    [(NSMutableDictionary *)root setObject:live forKey:@"wideReleaseTitles"];
     NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
     if (!out) return body;
     if (countOut) *countOut = [live count];
@@ -3455,6 +3452,36 @@ static void InstallDataWrapperAccessorHooks(void) {
         [d setObject:@"nil" forKey:@"data_class"];
     }
     ProbeEmit(d);
+    %orig;
+}
+
+%end
+
+// The front page builds this widget from the config layout, so "is it given data"
+// and "does the payload carry data" are separate questions. Behind the same
+// marker as the rest of the deep diagnostics.
+%hook IMNowInTheatersWidget
+
+- (void)setWidgetData:(id)data {
+    if (DiagnosticsEnabled()) {
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        [d setObject:@"widgetdata" forKey:@"event"];
+        [d setObject:@"IMNowInTheatersWidget" forKey:@"class"];
+        [d setObject:ProbeISO8601() forKey:@"ts"];
+        [d setObject:[NSNumber numberWithInt:(int)getpid()] forKey:@"pid"];
+        if ([data isKindOfClass:[NSDictionary class]]) {
+            [d setObject:[[(NSDictionary *)data allKeys] componentsJoinedByString:@","] forKey:@"keys"];
+            [d setObject:DescribeValue([(NSDictionary *)data objectForKey:@"wideReleaseTitles"])
+                  forKey:@"wideReleaseTitles"];
+            [d setObject:DescribeValue([(NSDictionary *)data objectForKey:@"titles"]) forKey:@"titles"];
+        } else if (data) {
+            [d setObject:NSStringFromClass([data class]) forKey:@"data_class"];
+            [d setObject:DescribeValue(data) forKey:@"data_value"];
+        } else {
+            [d setObject:@"nil" forKey:@"data_class"];
+        }
+        ProbeEmit(d);
+    }
     %orig;
 }
 

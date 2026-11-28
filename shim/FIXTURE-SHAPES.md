@@ -259,17 +259,27 @@ guessed: `IMHomepageResponse` declares
 
 and each resource protocol requires exactly one member with the same name as its key
 (`IMShowtimesInWideReleaseResource` -> a read-only `NSArray *wideReleaseTitles`;
-`IMHomepageTrailersResource` -> `-trailers`). So the value is an **object carrying the array under
-its own name**, not a flat list:
+`IMHomepageTrailersResource` -> `-trailers`).
+
+Measured with the accessor probe on the device (build 4.30, pid 33299): the envelope is wrapped and
+carries all three keys, and the two keys sent as **arrays** resolve while the one sent as an object
+does not:
 
 ```
-"wideReleaseTitles": { "wideReleaseTitles": [ {tconst,title,year,type,image{url,width,height}}, ... ] }
+IMHomepageResponse.trailers            array(0)
+IMHomepageResponse.nativeAdArticles    array(0)
+IMHomepageResponse.wideReleaseTitles   nil      <- sent as {wideReleaseTitles: [...]}
 ```
 
-A flat `{label, list}` (4.27–4.29) answers `-wideReleaseTitles` with nil, which draws the In
-Theaters section header and no cells — the blank row the owner saw. All three keys stay empty in
-the committed fixture apart from a fallback list of archive titles; the tweak injects the live
-one. The file also exists to remove the `-1001` timeout.
+So the value is a plain **array** of titles (4.31), not an object and not `{label, list}`:
+
+```
+"wideReleaseTitles": [ {tconst,title,year,type,image{url,width,height}}, ... ]
+```
+
+Both wrong shapes draw the In Theaters section header and no cells — the blank row. The committed
+fixture carries a fallback list of archive titles for the no-network case; the tweak injects the
+live one. The file also exists to remove the `-1001` timeout.
 
 ## fixtures/title-auxiliary.json
 
