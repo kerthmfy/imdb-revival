@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.20-noimg"
+#define kBuildTag @"4.21-threadredir"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -44,8 +44,6 @@ __attribute__((used)) static const char kBuild[] = "IMDB_SERVE_BUILD IMDB_NEEDS_
 static NSString *gLogPaths[2] = { nil, nil };
 static NSLock *gLogLock = nil;
 static NSMutableSet *gSeen = nil;      // dedupe for pass-through logging
-static NSMutableDictionary *gImageCache = nil;   // relayed photos, by live URL
-static NSLock *gImageCacheLock = nil;
 static NSString * const kRoutesDir = @"/Library/IMDbRevival/routes";
 
 static void ProbeInit(void) {
@@ -55,8 +53,6 @@ static void ProbeInit(void) {
 
     gLogLock = [[NSLock alloc] init];
     gSeen = [[NSMutableSet alloc] init];
-    gImageCache = [[NSMutableDictionary alloc] init];
-    gImageCacheLock = [[NSLock alloc] init];
     gLogPaths[1] = @"/tmp/imdb-probe.jsonl";
 
     const char *home = getenv("HOME");
@@ -1538,31 +1534,6 @@ static NSInteger RequestedImageWidth(NSString *path) {
     return w;
 }
 
-// Whatever the URL shape, never hand this device a multi-megabyte image: a
-// 2.5 MB original reached a search row and the app died on memory. Anything over
-// 120 KB is re-encoded to the size the row asked for (or 320 px).
-static NSData *DownscaleJPEG(NSData *src, NSInteger maxPixel) {
-    if ([src length] <= 120 * 1024) return src;
-    UIImage *img = [UIImage imageWithData:src];
-    if (!img) return src;
-    CGSize s = [img size];
-    if (s.width < 1 || s.height < 1) return src;
-    if (maxPixel <= 0) maxPixel = 320;
-    if (maxPixel > 640) maxPixel = 640;
-    CGFloat largest = MAX(s.width, s.height);
-    CGFloat scale = (CGFloat)maxPixel / largest;
-    if (scale >= 1.0) return src;
-    CGSize target = CGSizeMake(MAX(1.0, floor(s.width * scale)),
-                               MAX(1.0, floor(s.height * scale)));
-    UIGraphicsBeginImageContext(target);
-    [img drawInRect:CGRectMake(0, 0, target.width, target.height)];
-    UIImage *small = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    NSData *jpeg = small ? UIImageJPEGRepresentation(small, 0.8) : nil;
-    if ([jpeg length] && [jpeg length] < [src length]) return jpeg;
-    return src;
-}
-
 static NSURL *LiveImageURL(NSURLRequest *request) {
     NSString *rawPath = request.URL.path ? request.URL.path : @"/images/";
     NSInteger wantWidth = RequestedImageWidth(rawPath);
@@ -2305,15 +2276,159 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
     return hit;
 }
 
-#pragma mark - protocol
+#pragma mark - protocol result
+
+// What a worker produces. It travels to the client thread in one performSelector,
+// so the fetch and the client callback never share a thread.
+@interface IMDBProtocolResult : NSObject
+{
+    NSData *body;
+    NSString *ctype;
+    NSInteger status;
+    NSURLRequest *redirect;
+    NSURLResponse *redirectResponse;
+}
+- (id)initWithBody:(NSData *)b ctype:(NSString *)c status:(NSInteger)s;
+- (id)initWithRedirect:(NSURLRequest *)request response:(NSURLResponse *)response;
+- (NSData *)body;
+- (NSString *)ctype;
+- (NSInteger)status;
+- (NSURLRequest *)redirect;
+- (NSURLResponse *)redirectResponse;
+@end
+
+@implementation IMDBProtocolResult
+
+- (id)initWithBody:(NSData *)b ctype:(NSString *)c status:(NSInteger)s {
+    if ((self = [super init])) {
+        body = [b retain];
+        ctype = [[c isKindOfClass:[NSString class]] ? c : @"application/json" retain];
+        status = s;
+    }
+    return self;
+}
+
+- (id)initWithRedirect:(NSURLRequest *)request response:(NSURLResponse *)response {
+    if ((self = [super init])) {
+        redirect = [request retain];
+        redirectResponse = [response retain];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [body release];
+    [ctype release];
+    [redirect release];
+    [redirectResponse release];
+    [super dealloc];
+}
+
+- (NSData *)body { return body; }
+- (NSString *)ctype { return ctype; }
+- (NSInteger)status { return status; }
+- (NSURLRequest *)redirect { return redirect; }
+- (NSURLResponse *)redirectResponse { return redirectResponse; }
+
+@end
+
+// One serial queue for every live fetch. Several sendSynchronousRequest calls
+// alive at once — each spinning a run loop of its own — is the shape of the
+// EXC_BAD_ACCESS reports inside CFNetwork; serial makes it impossible.
+static dispatch_queue_t FetchQueue(void) {
+    static dispatch_queue_t q = NULL;
+    if (!q) q = dispatch_queue_create("com.imdbrevival.fetch", NULL);
+    return q;
+}
+
+// A run-loop callback is only delivered in a mode the client thread runs; default
+// and common cover a page at rest as well as one being scrolled.
+static NSArray *DeliveryModes(void) {
+    static NSArray *modes = nil;
+    if (!modes) {
+        modes = [[NSArray alloc] initWithObjects:NSDefaultRunLoopMode, NSRunLoopCommonModes, nil];
+    }
+    return modes;
+}
 
 @interface IMDBServeProtocol : NSURLProtocol
 {
-    BOOL _cancelled;
+    BOOL _stopped;             // set and read on the client thread only
+    NSThread *_clientThread;   // the thread startLoading was called on
 }
+- (void)deliver:(IMDBProtocolResult *)result;
+- (void)postResult:(IMDBProtocolResult *)result;
+- (void)scheduleWork:(SEL)work withRequest:(NSURLRequest *)request;
+- (void)runImage:(NSURLRequest *)request;
+- (void)runLiveSuggests:(NSURLRequest *)request;
+- (void)runTitleRoute:(NSURLRequest *)request;
 @end
 
 @implementation IMDBServeProtocol
+
+// The only place the protocol client is ever touched, and it always runs on the
+// thread that called startLoading: that is the contract NSURLProtocol works to,
+// and calling the client from a worker thread is a data race this app died on.
+// `_stopped` is written by -stopLoading and read here, both on that thread, so it
+// needs no lock.
+- (void)deliver:(IMDBProtocolResult *)result {
+    if (_stopped) return;
+    id client = [self client];
+    @try {
+        if ([result redirect]) {
+            [client URLProtocol:self
+          wasRedirectedToRequest:[result redirect]
+               redirectResponse:[result redirectResponse]];
+            // The redirected request is a load of its own; this instance is done
+            // with and must be closed, which is how Apple's own sample does it.
+            [client URLProtocol:self didFailWithError:
+             [NSError errorWithDomain:NSURLErrorDomain
+                                 code:NSURLErrorCancelled
+                             userInfo:nil]];
+            return;
+        }
+
+        NSData *b = [result body] ? [result body] : [NSData data];
+        NSDictionary *headers = ResponseHeaders([result ctype], [b length]);
+        NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:[[self request] URL]
+                                                              statusCode:[result status]
+                                                             HTTPVersion:@"HTTP/1.1"
+                                                            headerFields:headers];
+        [client URLProtocol:self didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+        if ([b length]) [client URLProtocol:self didLoadData:b];
+        [client URLProtocolDidFinishLoading:self];
+        [resp release];
+    } @catch (NSException *e) {
+        // The app parses these bodies on this stack: an exception here used to
+        // abort the process with nothing in the log.
+        LogException(@"deliver", e);
+    }
+}
+
+- (void)postResult:(IMDBProtocolResult *)result {
+    if (!_clientThread || _clientThread == [NSThread currentThread]) {
+        [self deliver:result];
+        return;
+    }
+    [self performSelector:@selector(deliver:)
+                 onThread:_clientThread
+               withObject:result
+            waitUntilDone:NO
+                    modes:DeliveryModes()];
+}
+
+- (void)scheduleWork:(SEL)work withRequest:(NSURLRequest *)request {
+    IMDBServeProtocol *me = [self retain];
+    NSURLRequest *req = [request retain];
+    dispatch_async(FetchQueue(), ^{
+        // iOS 6 does not give a dispatch block a pool of its own.
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        [me performSelector:work withObject:req];
+        [req release];
+        [me release];
+        [pool release];
+    });
+}
 
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
     if (!request) return NO;
@@ -2364,50 +2479,31 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
 
 - (void)startLoading {
     NSURLRequest *request = [self request];
+    _clientThread = [NSThread currentThread];
     // Entry trace: a route that is claimed and then never served says where the
     // page actually stops.
     ProbeLogRequest(request, @"start",
                     [NSDictionary dictionaryWithObject:(RouteNameForRequest(request) ? RouteNameForRequest(request) : @"(none)")
                                                 forKey:@"route"]);
 
-    // Search is the one route whose live answer is worth waiting for; handled
-    // off the caller's thread so search-as-you-type does not block on it.
+    // Search, photos and title data all need the network. They are handed to one
+    // serial queue: the caller is not blocked, and no two live fetches are ever
+    // alive at once. A thread per request is what made "concurrent" true.
     if (IsSuggestsRequest(request)) {
-        [NSThread detachNewThreadSelector:@selector(runLiveSuggests)
-                                 toTarget:self
-                               withObject:nil];
+        [self scheduleWork:@selector(runLiveSuggests:) withRequest:request];
         return;
     }
 
-    // Photos are the only traffic that crashes this app: every EXC_BAD_ACCESS
-    // report since the relay went in has an image in flight, and the app now dies
-    // at launch as the front page restores its cells. This switch answers images
-    // with 404 and no worker thread, so the rest of the tweak can be judged on
-    // its own. Set to 1 to bring the relay back.
-#define kRelayImages 0
+    // Photos: answered with a redirect, so the app loads the JPEG itself instead
+    // of this build holding, decoding and delivering it between two threads.
     if (IsImageRequest(request)) {
-#if kRelayImages
-        [NSThread detachNewThreadSelector:@selector(runImage)
-                                 toTarget:self
-                               withObject:nil];
-#else
-        NSDictionary *headers = ResponseHeaders(@"image/jpeg", 0);
-        NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:[request URL]
-                                                             statusCode:404
-                                                            HTTPVersion:@"HTTP/1.1"
-                                                           headerFields:headers];
-        [[self client] URLProtocol:self didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
-        [[self client] URLProtocolDidFinishLoading:self];
-        [resp release];
-#endif
+        [self scheduleWork:@selector(runImage:) withRequest:request];
         return;
     }
 
     // Title data: may need one live request before it can answer.
     if (IsTitleDataRoute(request)) {
-        [NSThread detachNewThreadSelector:@selector(runTitleRoute)
-                                 toTarget:self
-                               withObject:nil];
+        [self scheduleWork:@selector(runTitleRoute:) withRequest:request];
         return;
     }
 
@@ -2424,149 +2520,61 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
                      [NSNumber numberWithUnsignedInteger:[body length]], @"served_bytes",
                      nil]);
 
-    if (!ctype) ctype = @"application/json";
-    NSDictionary *headers = ResponseHeaders(ctype, [body length]);
-
-    NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:[request URL]
-                                                         statusCode:status
-                                                        HTTPVersion:@"HTTP/1.1"
-                                                       headerFields:headers];
-    [[self client] URLProtocol:self didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
-    if ([body length]) [[self client] URLProtocol:self didLoadData:body];
-    [[self client] URLProtocolDidFinishLoading:self];
-    [resp release];
+    // Already on the client thread, so -deliver: hands this over directly: one
+    // delivery path, one exception guard, one place that knows about _stopped.
+    [self deliver:[[[IMDBProtocolResult alloc] initWithBody:body
+                                                      ctype:ctype
+                                                     status:status] autorelease]];
 }
 
 - (void)stopLoading {
-    _cancelled = YES;
+    // Read only on this thread (see -deliver:), so no lock: the worker has no
+    // opinion about whether anyone still wants its answer.
+    _stopped = YES;
 }
 
-// Ten relays at once is ten concurrent TLS handshakes through tlsfix on a device
-// that has already shown threading trouble. Two at a time fills a grid just as
-// fast and keeps the stack shallow.
-static NSLock *gImageGate = nil;
-static NSInteger gImageBusy = 0;
-
-static BOOL ImageGateEnter(void) {
-    if (!gImageGate) gImageGate = [[NSLock alloc] init];
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:12.0];
-    for (;;) {
-        [gImageGate lock];
-        if (gImageBusy < 1) {
-            gImageBusy++;
-            [gImageGate unlock];
-            return YES;
-        }
-        [gImageGate unlock];
-        if ([deadline timeIntervalSinceNow] <= 0) return NO;
-        usleep(40 * 1000);
-    }
-}
-
-static void ImageGateLeave(void) {
-    [gImageGate lock];
-    if (gImageBusy > 0) gImageBusy--;
-    [gImageGate unlock];
-}
-
-// Worker thread: relay a photo from the https origin that still serves it.
-- (void)runImage {
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    NSURLRequest *request = [[self request] retain];
-    BOOL gated = ImageGateEnter();
-
+// Worker thread: photos are answered with a redirect to the https origin that
+// still serves them, and the app loads the JPEG itself over the same TLS stack it
+// uses for every other request. Relaying those bytes through here is what
+// crashed: a JPEG decoded on our own stack, delivered across threads, on a device
+// one allocation away from a jetsam.
+- (void)runImage:(NSURLRequest *)request {
     NSURL *live = LiveImageURL(request);
-    NSString *key = [live absoluteString];
-    NSString *source = @"image-live";
-    NSString *err = nil;
-    NSInteger status = 0;
-    NSData *body = nil;
-    NSString *ctype = nil;
-
-    // The same portraits are asked for on every open, and each is a few KB, so
-    // keep them in memory instead of re-fetching per request. Bounded.
-    [gImageCacheLock lock];
-    NSDictionary *hit = [[gImageCache objectForKey:key] retain];
-    [gImageCacheLock unlock];
-
-    if (hit) {
-        body = [[hit objectForKey:@"body"] retain];
-        ctype = [[hit objectForKey:@"ctype"] retain];
-        status = 200;
-        source = @"image-cache";
-    } else {
-        body = [FetchHTTPS(live, 8.0, &status, &ctype, &err) retain];
-        // Small and few: a 512 MB device cannot hold a wallpaper-sized cache.
-        if (body && [body length] <= 192 * 1024) {
-            [gImageCacheLock lock];
-            if ([gImageCache count] < 32) {
-                [gImageCache setObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                                        body, @"body", (ctype ? ctype : @"image/jpeg"), @"ctype", nil]
-                                forKey:key];
-            }
-            [gImageCacheLock unlock];
-        }
-    }
-    if (!ctype) ctype = @"image/jpeg";
-    BOOL ok = (status == 200 && [body length] > 0);
-    if (ok && [body length] > 120 * 1024) {
-        NSInteger want = RequestedImageWidth(request.URL.path ? request.URL.path : @"");
-        NSData *small = DownscaleJPEG(body, want > 0 ? want : 320);
-        if (small && small != body) {
-            [body release];
-            body = [small retain];
-        }
+    if (!live) {
+        [self postResult:[[[IMDBProtocolResult alloc] initWithBody:[NSData data]
+                                                             ctype:@"image/jpeg"
+                                                            status:404] autorelease]];
+        return;
     }
 
-    NSString *route = ok ? source
-                         : [NSString stringWithFormat:@"image-fail(%@)", err ? err : @"no body"];
+    NSMutableURLRequest *hop = [[[NSMutableURLRequest alloc] initWithURL:live] autorelease];
+    [hop setValue:@"IMDb/3.4.2 (iPad; iPhone OS 6.1.3)" forHTTPHeaderField:@"User-Agent"];
+    // The hop is loaded by the system loader; it must not be claimed back.
+    [NSURLProtocol setProperty:[NSNumber numberWithBool:YES] forKey:kServedKey inRequest:hop];
+
+    NSDictionary *headers = [NSDictionary dictionaryWithObjectsAndKeys:
+                             [live absoluteString], @"Location",
+                             @"image/jpeg", @"Content-Type",
+                             @"0", @"Content-Length",
+                             nil];
+    NSHTTPURLResponse *resp = [[[NSHTTPURLResponse alloc] initWithURL:[request URL]
+                                                          statusCode:302
+                                                         HTTPVersion:@"HTTP/1.1"
+                                                        headerFields:headers] autorelease];
+
     ProbeLogRequest(request, @"serve",
                     [NSDictionary dictionaryWithObjectsAndKeys:
-                     route, @"route",
-                     [NSNumber numberWithInteger:ok ? 200 : 404], @"served_status",
-                     [NSNumber numberWithUnsignedInteger:[body length]], @"served_bytes",
+                     @"image-redirect", @"route",
+                     [NSNumber numberWithInteger:302], @"served_status",
                      [live absoluteString], @"live_url",
                      nil]);
 
-    if (!_cancelled) {
-        // The client must be driven on its own run loop (the main one); calling
-        // it from this worker thread is a data race the app can crash on.
-        NSData *outBody = [body retain];
-        NSString *outCtype = [ctype retain];
-        NSInteger outStatus = ok ? 200 : 404;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!_cancelled) {
-                NSDictionary *headers = ResponseHeaders(outCtype, [outBody length]);
-                NSHTTPURLResponse *out = [[NSHTTPURLResponse alloc] initWithURL:[request URL]
-                                                                    statusCode:outStatus
-                                                                   HTTPVersion:@"HTTP/1.1"
-                                                                  headerFields:headers];
-                // Never let CFNetwork near its cache on our behalf: the crash
-                // report points at com.apple.CFURLCACHE_work_queue, and this was
-                // the only response we handed over as storable.
-                [[self client] URLProtocol:self didReceiveResponse:out cacheStoragePolicy:NSURLCacheStorageNotAllowed];
-                if ([outBody length]) [[self client] URLProtocol:self didLoadData:outBody];
-                [[self client] URLProtocolDidFinishLoading:self];
-                [out release];
-            }
-            [outBody release];
-            [outCtype release];
-        });
-    }
-
-    [hit release];
-    [body release];
-    [ctype release];
-    [request release];
-    if (gated) ImageGateLeave();
-    [pool release];
+    [self postResult:[[[IMDBProtocolResult alloc] initWithRedirect:hop
+                                                          response:resp] autorelease]];
 }
 
 // Worker thread: try the live host, log which side answered, deliver either way.
-- (void)runLiveSuggests {
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    NSURLRequest *request = [[self request] retain];
-
+- (void)runLiveSuggests:(NSURLRequest *)request {
     NSInteger status = 0;
     NSString *err = nil;
     NSURL *live = LiveSuggestsURL(request);
@@ -2604,29 +2612,16 @@ static void ImageGateLeave(void) {
                            nil];
     ProbeLogRequest(request, @"serve", extra);
 
-    if (!_cancelled) {
-        NSDictionary *headers = ResponseHeaders(ctype, [body length]);
-        NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:[request URL]
-                                                             statusCode:status
-                                                            HTTPVersion:@"HTTP/1.1"
-                                                           headerFields:headers];
-        [[self client] URLProtocol:self didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
-        if ([body length]) [[self client] URLProtocol:self didLoadData:body];
-        [[self client] URLProtocolDidFinishLoading:self];
-        [resp release];
-    }
-
-    [request release];
-    [pool release];
+    [self postResult:[[[IMDBProtocolResult alloc] initWithBody:body
+                                                          ctype:ctype
+                                                         status:status] autorelease]];
 }
 
 // Worker thread: answer maindetails / title-auxiliary with the film that was
 // asked for, not the fixture's. One live suggestion request per new tconst; the
 // answer is cached, so the second route of the same page is free and a title
 // already seen in search costs no request at all.
-- (void)runTitleRoute {
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    NSURLRequest *request = [[self request] retain];
+- (void)runTitleRoute:(NSURLRequest *)request {
     ProbeLogRequest(request, @"stage", [NSDictionary dictionaryWithObject:@"begin" forKey:@"stage"]);
     NSString *tconst = TconstForRequest(request);
     // fullcredits is often sent without the id; the page being opened is the
@@ -2694,35 +2689,9 @@ static void ImageGateLeave(void) {
     if (liveErr) [extra setObject:liveErr forKey:@"live_error"];
     ProbeLogRequest(request, @"serve", extra);
 
-    if (!_cancelled) {
-        NSData *outBody = [body retain];
-        NSString *outCtype = [(ctype ? ctype : @"application/json") retain];
-        NSInteger outStatus = status;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            // The app parses the body synchronously on this stack: an exception
-            // here used to abort the process. Catch, log, and never crash.
-            @try {
-                if (!_cancelled) {
-                    NSDictionary *headers = ResponseHeaders(outCtype, [outBody length]);
-                    NSHTTPURLResponse *out = [[NSHTTPURLResponse alloc] initWithURL:[request URL]
-                                                                        statusCode:outStatus
-                                                                       HTTPVersion:@"HTTP/1.1"
-                                                                      headerFields:headers];
-                    [[self client] URLProtocol:self didReceiveResponse:out cacheStoragePolicy:NSURLCacheStorageNotAllowed];
-                    if ([outBody length]) [[self client] URLProtocol:self didLoadData:outBody];
-                    [[self client] URLProtocolDidFinishLoading:self];
-                    [out release];
-                }
-            } @catch (NSException *e) {
-                LogException(@"deliver", e);
-            }
-            [outBody release];
-            [outCtype release];
-        });
-    }
-
-    [request release];
-    [pool release];
+    [self postResult:[[[IMDBProtocolResult alloc] initWithBody:body
+                                                          ctype:ctype
+                                                         status:status] autorelease]];
 }
 
 @end
@@ -2881,15 +2850,41 @@ static void LogWrap(NSString *op, NSString *key, id value) {
                nil]);
 }
 
-// IMDataWrapper's own accessors are never called (subclasses override them),
-// so hook every subclass's no-argument object getters (type encoding
-// "@16@0:8") with one shared logger. The original IMP is preserved per method.
-static NSMutableDictionary *gOrigIMPs = nil;
+// armv7 encodes a no-argument object getter as "@8@0:4" and arm64 as "@16@0:8";
+// matching the arm64 string meant this hooked nothing at all on the iPad. Match
+// the shape instead: returns an object and takes no argument besides self/_cmd.
+static BOOL IsNoArgObjectMethod(Method m) {
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc || enc[0] != '@') return NO;
+    if (enc[1] == '?') return NO;   // a block, not an accessor
+    return method_getNumberOfArguments(m) == 2;
+}
+
+// IMDataWrapper's own accessors are never called (subclasses override them), so
+// hooking them means walking the whole class list and swapping every subclass's
+// no-argument object getter for a logging block. That is a lot of live IMP churn,
+// and a lot of log lines, to answer one question, so it stays off unless the
+// marker exists. Create /Library/IMDbRevival/accessorhooks to turn it on.
+static NSString * const kAccessorHookMark = @"/Library/IMDbRevival/accessorhooks";
+
+static BOOL AccessorHooksEnabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = (access([kAccessorHookMark UTF8String], F_OK) == 0) ? 1 : 0;
+    return enabled == 1;
+}
 
 static void InstallDataWrapperAccessorHooks(void) {
+    if (!AccessorHooksEnabled()) {
+        ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+                   @"accessor-hooks", @"event",
+                   [NSNumber numberWithInt:0], @"hooked",
+                   @"marker absent", @"skipped",
+                   ProbeISO8601(), @"ts",
+                   nil]);
+        return;
+    }
     Class base = objc_getClass("IMDataWrapper");
     if (!base) { ProbeEmit([NSDictionary dictionaryWithObject:@"no IMDataWrapper class" forKey:@"event"]); return; }
-    gOrigIMPs = [[NSMutableDictionary alloc] init];
 
     int total = objc_getClassList(NULL, 0);
     if (total <= 0) return;
@@ -2909,13 +2904,9 @@ static void InstallDataWrapperAccessorHooks(void) {
         Method *methods = class_copyMethodList(c, &mc);
         for (unsigned int j = 0; j < mc; j++) {
             Method m = methods[j];
-            const char *enc = method_getTypeEncoding(m);
-            if (!enc || strcmp(enc, "@16@0:8") != 0) continue;
+            if (!IsNoArgObjectMethod(m)) continue;
             SEL sel = method_getName(m);
-            NSString *key = [NSString stringWithFormat:@"%s|%s", class_getName(c), sel_getName(sel)];
-            if ([gOrigIMPs objectForKey:key]) continue;
             IMP orig = method_getImplementation(m);
-            [gOrigIMPs setObject:[NSValue valueWithPointer:(const void *)orig] forKey:key];
             NSString *op = [NSString stringWithFormat:@"%s.%s", class_getName(c), sel_getName(sel)];
             __block IMP origBlock = orig;
             __block SEL selBlock = sel;
