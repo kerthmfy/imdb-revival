@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.34-tapprobe"
+#define kBuildTag @"4.35-tconstid"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -1664,13 +1664,29 @@ static NSString *RouteNameForRequest(NSURLRequest *request) {
 
 // /title/tt0133093/maindetails/ and ?tconst= are both legacy shapes; take
 // whichever the app used.
+// IMDb ids outgrew the 9-character `tt` + 7 digits the archived fixtures were
+// built for: anything added from 2020 on is `tt` + 8 digits (tt32558705). The old
+// `length == 9` test rejected those, so /title/tt…/maindetails was answered with a
+// blank body while the query-string routes resolved the same id and served real
+// data — a title page with no title, plot or cast, from a perfectly good cache.
+static BOOL IsTconst(NSString *s) {
+    NSUInteger n = [s length];
+    if (n < 3 || n > 12) return NO;
+    if (![s hasPrefix:@"tt"]) return NO;
+    for (NSUInteger i = 2; i < n; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+    return YES;
+}
+
 static NSString *TconstForRequest(NSURLRequest *request) {
     NSString *path = request.URL.path;
     if ([path hasPrefix:@"/title/"]) {
         NSArray *parts = [path componentsSeparatedByString:@"/"];
         if ([parts count] > 2) {
             NSString *cand = [parts objectAtIndex:2];
-            if ([cand length] == 9 && [cand hasPrefix:@"tt"]) return cand;
+            if (IsTconst(cand)) return cand;
         }
     }
     NSString *q = request.URL.query;
@@ -1678,7 +1694,8 @@ static NSString *TconstForRequest(NSURLRequest *request) {
         NSArray *pairs = [q componentsSeparatedByString:@"&"];
         for (NSString *pair in pairs) {
             if ([pair hasPrefix:@"tconst="]) {
-                return [pair substringFromIndex:7];
+                NSString *cand = [pair substringFromIndex:7];
+                if (IsTconst(cand)) return cand;
             }
         }
     }
