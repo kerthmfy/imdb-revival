@@ -245,7 +245,7 @@ no archived body:
 ```
 @type: 'homepage'
 @jstlMeta: { responseType, requestId, serverTimeMs, timestamp, subrequestTimes }
-trailers, wideReleaseTitles, nativeAdArticles   (the three collections IMHomepageResponse exposes)
+showtimesWideReleases, trailers, nativeAdArticles   (the three collections IMHomepageResponse reads)
 ```
 
 The three collections' contract, read out of the 3.4.2 binary (armv7, `IMDb` 8.9 MB) rather than
@@ -257,29 +257,42 @@ guessed: `IMHomepageResponse` declares
 - (NSArray *)nativeAdArticles
 ```
 
-and each resource protocol requires exactly one member with the same name as its key
-(`IMShowtimesInWideReleaseResource` -> a read-only `NSArray *wideReleaseTitles`;
-`IMHomepageTrailersResource` -> `-trailers`).
-
-Measured with the accessor probe on the device (build 4.30, pid 33299): the envelope is wrapped and
-carries all three keys, and the two keys sent as **arrays** resolve while the one sent as an object
-does not:
+The accessor is not a thin pass-through, and disassembling it settles both keys. `IMHomepageResponse
+-wideReleaseTitles` (imp `0x2ca0f5`) decompiles to:
 
 ```
-IMHomepageResponse.trailers            array(0)
-IMHomepageResponse.nativeAdArticles    array(0)
-IMHomepageResponse.wideReleaseTitles   nil      <- sent as {wideReleaseTitles: [...]}
+[[IMShowtimesInWideReleaseResponse objectWithDictionary:
+    [[self rawData] dictionaryForKey:@"showtimesWideReleases"]] titles]
 ```
 
-So the value is a plain **array** of titles (4.31), not an object and not `{label, list}`:
+and `IMShowtimesInWideReleaseResponse -titles` (imp `0x2c8d0d`) to:
 
 ```
-"wideReleaseTitles": [ {tconst,title,year,type,image{url,width,height}}, ... ]
+[[[self rawData] arrayForKey:@"titlesInWideRelease"] wrappedArray:[IMZuluTitle class]]
 ```
 
-Both wrong shapes draw the In Theaters section header and no cells — the blank row. The committed
-fixture carries a fallback list of archive titles for the no-network case; the tweak injects the
-live one. The file also exists to remove the `-1001` timeout.
+So the envelope key is **`showtimesWideReleases`** (nothing reads a key named `wideReleaseTitles`),
+and its value is a dict carrying **`titlesInWideRelease`**:
+
+```
+"showtimesWideReleases": { "titlesInWideRelease": [ …IMZuluTitle dicts… ] }
+```
+
+Each entry becomes an `IMZuluTitle`, whose getters (imps `0x2aa374`–`0x2aae58`) read:
+
+```
+title      stringForKey:@"title"
+image      dictionaryForKey:@"image" -> +objectWithDictionary: (IMImage: url, width, height)
+titleType  stringForKey:@"titleType"     "movie" / "short" / "tvEpisode"
+rating     numberForKey:@"rating"
+id         stringForKey:@"id", componentsSeparatedByString:@"/", objectAtIndex:2
+           -> so "/title/tt1320253/" (a bare tconst yields nothing: index 2 of one component)
+```
+
+That is why `{label, list}` (4.27–4.29), `{wideReleaseTitles: [...]}` (4.30) and a plain array (4.31)
+all drew the In Theaters header and no cells: none of them put a dict under the key the getter reads.
+The committed fixture carries a fallback list of archive titles for the no-network case; the tweak
+injects the live one. The file also exists to remove the `-1001` timeout.
 
 ## fixtures/title-auxiliary.json
 

@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.31-widearray"
+#define kBuildTag @"4.32-widetype"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -2382,19 +2382,56 @@ static NSArray *LiveWideReleases(void) {
 // failed lookup returns the body untouched, so the archive list is the fallback
 // rather than an empty row.
 //
-// The value is a plain array. Measured with the accessor probe on (4.30): the two
-// sibling keys that are arrays resolve — IMHomepageResponse.trailers -> array(0),
-// .nativeAdArticles -> array(0) — while .wideReleaseTitles, sent as a nested
-// object, came back nil. So the accessor hands back an array-valued key and
-// answers nil for anything else, which is why {label, list} (4.27-4.29) and
-// {wideReleaseTitles: [...]} (4.30) both drew the section header and no cells.
+// Read out of the app binary, not guessed: IMHomepageResponse -wideReleaseTitles
+// never looks at a key of that name. It is
+//
+//   [[IMShowtimesInWideReleaseResponse objectWithDictionary:
+//       [[self rawData] dictionaryForKey:@"showtimesWideReleases"]] titles]
+//
+// and -titles on that response is
+//
+//   [[[self rawData] arrayForKey:@"titlesInWideRelease"] wrappedArray:[IMZuluTitle class]]
+//
+// so the envelope needs "showtimesWideReleases": {"titlesInWideRelease": [...]}.
+// That is why {label, list} (4.27-4.29), {wideReleaseTitles: [...]} (4.30) and a
+// plain array (4.31) all drew the header and no cells: none of them put a dict
+// under the key the getter reads.
+//
+// Each entry becomes an IMZuluTitle, whose getters read: title (string), image
+// (dict -> IMImage), titleType (string, "movie"/"short"/"tvEpisode"), year
+// (string), rating (number) and id — that one is split on "/" and component 2 is
+// taken, so it is "/title/tt1320253/" and not a bare tconst.
+static NSDictionary *WideReleaseResource(NSArray *live) {
+    NSMutableArray *entries = [NSMutableArray arrayWithCapacity:[live count]];
+    for (id item in live) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSMutableDictionary *e = [NSMutableDictionary dictionaryWithDictionary:item];
+        NSString *tconst = [item objectForKey:@"tconst"];
+        if ([tconst isKindOfClass:[NSString class]] && [tconst length]) {
+            [e setObject:[NSString stringWithFormat:@"/title/%@/", tconst] forKey:@"id"];
+        }
+        NSString *type = [item objectForKey:@"type"];
+        if ([type isKindOfClass:[NSString class]] && [type length]) {
+            [e setObject:([type isEqualToString:@"feature"] ? @"movie" : type)
+                  forKey:@"titleType"];
+        }
+        [entries addObject:e];
+    }
+    if (![entries count]) return nil;
+    return [NSDictionary dictionaryWithObject:entries forKey:@"titlesInWideRelease"];
+}
+
 static NSData *InjectWideReleases(NSData *body, NSArray *live, NSInteger *countOut) {
     if (![live count] || ![body length]) return body;
     id root = [NSJSONSerialization JSONObjectWithData:body
                                              options:NSJSONReadingMutableContainers
                                                error:NULL];
     if (![root isKindOfClass:[NSMutableDictionary class]]) return body;
-    [(NSMutableDictionary *)root setObject:live forKey:@"wideReleaseTitles"];
+    NSDictionary *resource = WideReleaseResource(live);
+    if (!resource) return body;
+    [(NSMutableDictionary *)root setObject:resource forKey:@"showtimesWideReleases"];
+    // The old key was never read; leaving it in the body only made the log lie.
+    [(NSMutableDictionary *)root removeObjectForKey:@"wideReleaseTitles"];
     NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
     if (!out) return body;
     if (countOut) *countOut = [live count];
@@ -3054,7 +3091,12 @@ static void IMDBUncaughtHandler(NSException *e) {
 // page then renders yesterday's payload and the tweak looks broken. Clear it
 // once per build tag.
 static void PurgeStaleURLCache(void) {
-    NSString *marker = [@"/Library/IMDbRevival/purged-" stringByAppendingString:kBuildTag];
+    // The marker has to live where the sandboxed app can actually write, or it is
+    // never created and this purges on every launch: /Library is not writable
+    // from the app (no purged-* file has ever existed there).
+    NSString *markerDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches"];
+    NSString *marker = [markerDir stringByAppendingPathComponent:
+                        [@"imdb-purged-" stringByAppendingString:kBuildTag]];
     if (access([marker UTF8String], F_OK) == 0) return;
     // CFNetwork puts an app's URLCache at Library/Caches/<bundle-id>/Cache.db,
     // not at Library/Caches/URLCache: the old path never existed, so nothing was
@@ -3080,8 +3122,13 @@ static void PurgeStaleURLCache(void) {
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     [d setObject:@"urlcache" forKey:@"event"];
     [d setObject:[NSNumber numberWithUnsignedInteger:removed] forKey:@"removed"];
+    [d setObject:marker forKey:@"marker"];
     [d setObject:ProbeISO8601() forKey:@"ts"];
     ProbeEmit(d);
+    [[NSFileManager defaultManager] createDirectoryAtPath:markerDir
+                             withIntermediateDirectories:YES
+                                              attributes:nil
+                                                   error:NULL];
     [@"" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
 
