@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.22-imgsized"
+#define kBuildTag @"4.24-imgclean"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 static void InstallDataWrapperAccessorHooks(void);
+static BOOL DiagnosticsEnabled(void);
 
 __attribute__((used)) static const char kBuild[] = "IMDB_SERVE_BUILD IMDB_NEEDS_ROUTES";
 
@@ -2413,6 +2414,21 @@ static NSArray *DeliveryModes(void) {
         if ([b length]) [client URLProtocol:self didLoadData:b];
         [client URLProtocolDidFinishLoading:self];
         [resp release];
+
+        // The image path is only half answered by "we served 200": this says the
+        // callbacks actually reached the client, on which thread, and how much
+        // went with them. One line per response, so it waits for the marker.
+        if (DiagnosticsEnabled()) {
+            ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+                       @"delivered", @"event",
+                       [NSNumber numberWithUnsignedInteger:[b length]], @"bytes",
+                       [NSNumber numberWithInteger:[result status]], @"status",
+                       [NSNumber numberWithBool:[[NSThread currentThread] isMainThread]], @"main",
+                       NSStringFromClass([client class]), @"client",
+                       ProbeISO8601(), @"ts",
+                       [NSNumber numberWithInt:(int)getpid()], @"pid",
+                       nil]);
+        }
     } @catch (NSException *e) {
         // The app parses these bodies on this stack: an exception here used to
         // abort the process with nothing in the log.
@@ -2747,11 +2763,26 @@ static void IMDBUncaughtHandler(NSException *e) {
 static void PurgeStaleURLCache(void) {
     NSString *marker = [@"/Library/IMDbRevival/purged-" stringByAppendingString:kBuildTag];
     if (access([marker UTF8String], F_OK) == 0) return;
-    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/URLCache"];
+    // CFNetwork puts an app's URLCache at Library/Caches/<bundle-id>/Cache.db,
+    // not at Library/Caches/URLCache: the old path never existed, so nothing was
+    // ever purged and yesterday's bodies answered taps without asking us.
+    NSMutableArray *dirs = [NSMutableArray array];
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    if ([bid length]) {
+        [dirs addObject:[NSHomeDirectory() stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"Library/Caches/%@", bid]]];
+    }
+    [dirs addObject:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/URLCache"]];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSUInteger removed = 0;
-    for (NSString *item in [fm contentsOfDirectoryAtPath:dir error:NULL]) {
-        if ([fm removeItemAtPath:[dir stringByAppendingPathComponent:item] error:NULL]) removed++;
+    for (NSString *dir in dirs) {
+        BOOL legacy = [dir hasSuffix:@"/URLCache"];
+        for (NSString *item in [fm contentsOfDirectoryAtPath:dir error:NULL]) {
+            // Only the cache database and its sidecars; the same directory holds
+            // shader and snapshot caches that are none of our business.
+            if (!legacy && ![item hasPrefix:@"Cache.db"]) continue;
+            if ([fm removeItemAtPath:[dir stringByAppendingPathComponent:item] error:NULL]) removed++;
+        }
     }
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     [d setObject:@"urlcache" forKey:@"event"];
@@ -2889,21 +2920,22 @@ static BOOL IsNoArgObjectMethod(Method m) {
     return method_getNumberOfArguments(m) == 2;
 }
 
-// IMDataWrapper's own accessors are never called (subclasses override them), so
-// hooking them means walking the whole class list and swapping every subclass's
-// no-argument object getter for a logging block. That is a lot of live IMP churn,
-// and a lot of log lines, to answer one question, so it stays off unless the
-// marker exists. Create /Library/IMDbRevival/accessorhooks to turn it on.
+// Deep diagnostics live behind one marker file: the IMDataWrapper accessor
+// swizzle (which walks the whole class list and swaps every subclass's
+// no-argument getter) and the image delivery traces. Both are a lot of live IMP
+// churn and log lines to answer a question the build is usually not asking, so
+// they stay off unless /Library/IMDbRevival/accessorhooks exists. The name
+// predates it gating more than the accessors; it is the same marker.
 static NSString * const kAccessorHookMark = @"/Library/IMDbRevival/accessorhooks";
 
-static BOOL AccessorHooksEnabled(void) {
+static BOOL DiagnosticsEnabled(void) {
     static int enabled = -1;
     if (enabled < 0) enabled = (access([kAccessorHookMark UTF8String], F_OK) == 0) ? 1 : 0;
     return enabled == 1;
 }
 
 static void InstallDataWrapperAccessorHooks(void) {
-    if (!AccessorHooksEnabled()) {
+    if (!DiagnosticsEnabled()) {
         ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
                    @"accessor-hooks", @"event",
                    [NSNumber numberWithInt:0], @"hooked",
@@ -3098,7 +3130,32 @@ static void InstallDataWrapperAccessorHooks(void) {
 
 %end
 
-// What the cast row is handed: keys plus the headshot URL, if any.
+// The ground truth for "did an image reach a view": UIKit's own setter, logged
+// with a cap because a scrolling list calls it a great many times. A view that
+// only ever receives nil says the bytes never became a UIImage.
+static int gSetImageLogged = 0;
+
+%hook UIImageView
+
+- (void)setImage:(UIImage *)image {
+    // Only images a row or a poster could be: the launch chorus of 1x3 and 14x14
+    // glyphs filled the cap before the first poster was ever served.
+    CGSize s = image ? [image size] : CGSizeMake(0, 0);
+    if (DiagnosticsEnabled() && gSetImageLogged < 300 &&
+        image && s.width >= 40 && s.height >= 40) {
+        gSetImageLogged++;
+        ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+                   @"viewimage", @"event",
+                   NSStringFromClass([self class]), @"view",
+                   NSStringFromCGSize(s), @"image",
+                   ProbeISO8601(), @"ts",
+                   [NSNumber numberWithInt:(int)getpid()], @"pid", nil]);
+    }
+    %orig;
+}
+
+%end
+
 %hook IMTitlePagePersonRoleWidget
 
 - (void)setWidgetData:(id)data {
