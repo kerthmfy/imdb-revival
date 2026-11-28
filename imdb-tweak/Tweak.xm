@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.28-livehome"
+#define kBuildTag @"4.29-homecache"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -2224,6 +2224,97 @@ static NSString *TmdbString(id root, NSString *key) {
 // on a cold cache, none once the cache holds it.
 static NSArray *gWideReleases = nil;
 
+// The row must not cost the launch. Resolving it live is a dozen HTTPS requests
+// (~14 s measured on the iPad at 01:33:44 -> 01:33:58), and in 4.28 that work ran
+// on the fetch queue in front of the answer, so a search typed during launch
+// waited behind it. Now the page answers from the last resolved list and the
+// refresh happens after everything else the app asked for.
+//
+// The list lives next to the title cache, in the app's own container: /Library is
+// not writable from the sandbox, which is why a marker written there never
+// appears.
+static NSString *HomeCachePath(void) {
+    const char *home = getenv("HOME");
+    if (!home) return nil;
+    return [NSString stringWithFormat:@"%s/Library/Caches/imdb-homecache.plist", home];
+}
+
+// Only the fetch queue touches these, so they need no lock.
+static NSArray *gHomeList = nil;
+static NSTimeInterval gHomeFetched = 0;
+static NSString *gHomeSource = nil;
+static BOOL gHomeRefreshQueued = NO;
+
+static const NSInteger kHomeMaxAgeS = 12 * 3600;
+
+static void HomeCacheSet(NSArray *list, NSTimeInterval fetched, NSString *source) {
+    if (list != gHomeList) {
+        [gHomeList release];
+        gHomeList = [list retain];
+    }
+    gHomeFetched = fetched;
+    [gHomeSource release];
+    gHomeSource = [source copy];
+}
+
+static NSArray *HomeCacheRead(NSTimeInterval *fetchedOut) {
+    NSString *path = HomeCachePath();
+    if (!path) return nil;
+    NSData *raw = [NSData dataWithContentsOfFile:path];
+    if (![raw length]) return nil;
+    id root = [NSPropertyListSerialization propertyListWithData:raw
+                                                       options:0
+                                                        format:NULL
+                                                         error:NULL];
+    if (![root isKindOfClass:[NSDictionary class]]) return nil;
+    id list = [(NSDictionary *)root objectForKey:@"list"];
+    if (![list isKindOfClass:[NSArray class]] || ![list count]) return nil;
+    id fetched = [(NSDictionary *)root objectForKey:@"fetched"];
+    if (fetchedOut) {
+        *fetchedOut = [fetched respondsToSelector:@selector(doubleValue)]
+                      ? [fetched doubleValue] : 0;
+    }
+    return list;
+}
+
+// A failed write must never cost the page, so a failure here is silent: the next
+// launch simply refreshes again.
+static void HomeCacheWrite(NSArray *list, NSTimeInterval fetched) {
+    NSString *path = HomeCachePath();
+    if (!path || ![list count]) return;
+    NSDictionary *root = [NSDictionary dictionaryWithObjectsAndKeys:
+                          [NSNumber numberWithLongLong:(long long)fetched], @"fetched",
+                          list, @"list",
+                          nil];
+    NSData *data = [NSPropertyListSerialization dataFromPropertyList:root
+                                                             format:NSPropertyListBinaryFormat_v1_0
+                                                   errorDescription:NULL];
+    if (!data) return;
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:NULL];
+    [data writeToFile:path atomically:YES];
+}
+
+// What the page renders right now: what this launch already resolved, else the
+// disk list, else nothing — and the caller then leaves the fixture's own list in
+// place. Never a live request.
+static NSArray *HomeListForAnswer(NSInteger *ageOut, NSString **sourceOut) {
+    static int loaded = 0;
+    if (!loaded) {
+        loaded = 1;
+        NSTimeInterval fetched = 0;
+        NSArray *disk = HomeCacheRead(&fetched);
+        if (disk) HomeCacheSet(disk, fetched, @"disk");
+    }
+    if (ageOut) {
+        *ageOut = (gHomeFetched > 0) ? (NSInteger)(time(NULL) - (time_t)gHomeFetched) : -1;
+    }
+    if (sourceOut) *sourceOut = (gHomeSource ? gHomeSource : @"fixture");
+    return gHomeList;
+}
+
 static NSArray *LiveWideReleases(void) {
     if (gWideReleases) return gWideReleases;
     NSString *key = APIKey(@"TMDBAPIKey");
@@ -2290,8 +2381,7 @@ static NSArray *LiveWideReleases(void) {
 // payload — including the @jstlMeta refresh ServeRoute already did — alone. A
 // failed lookup returns the body untouched, so the archive list is the fallback
 // rather than an empty row.
-static NSData *InjectWideReleases(NSData *body, NSInteger *countOut) {
-    NSArray *live = LiveWideReleases();
+static NSData *InjectWideReleases(NSData *body, NSArray *live, NSInteger *countOut) {
     if (![live count] || ![body length]) return body;
     id root = [NSJSONSerialization JSONObjectWithData:body
                                              options:NSJSONReadingMutableContainers
@@ -2506,6 +2596,8 @@ static NSArray *DeliveryModes(void) {
 - (void)runLiveSuggests:(NSURLRequest *)request;
 - (void)runTitleRoute:(NSURLRequest *)request;
 - (void)runHomepage:(NSURLRequest *)request;
+- (void)queueHomeRefresh;
+- (void)runHomeRefresh;
 @end
 
 @implementation IMDBServeProtocol
@@ -2740,16 +2832,26 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
                                                          status:status] autorelease]];
 }
 
-// Worker thread: the fixture envelope with the Now in Theaters list swapped for
-// the live one. Logged with the count so a row that stayed on the archive list is
-// visible as wide_releases:0 rather than an unexplained stale row.
+// Worker thread: answer from the last known list, then refresh behind everything
+// else. The app asks for the homepage three times per launch, so the second or
+// third request of the same launch — or the next launch — picks up a fresh list
+// without anyone having waited for it.
+//
+// Logged with wide_releases (how many entries were injected), home_source (disk,
+// refresh, fixture) and home_age_s (-1 when there is no disk list), so a row on
+// the archived list is visible as wide_releases:0 home_source:fixture rather than
+// as an unexplained stale row.
 - (void)runHomepage:(NSURLRequest *)request {
+    NSInteger homeAge = 0;
+    NSString *source = nil;
+    NSArray *known = HomeListForAnswer(&homeAge, &source);
+
     NSInteger status = 200;
     NSString *route = nil;
     NSString *ctype = nil;
     NSInteger live = 0;
     NSData *body = ServeRoute(request, nil, &status, &route, &ctype);
-    body = InjectWideReleases(body, &live);
+    body = InjectWideReleases(body, known, &live);
     if (!body) body = [NSData data];
     if (!ctype) ctype = @"application/json";
 
@@ -2759,11 +2861,51 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
                      [NSNumber numberWithInteger:status], @"served_status",
                      [NSNumber numberWithUnsignedInteger:[body length]], @"served_bytes",
                      [NSNumber numberWithInteger:live], @"wide_releases",
+                     (source ? source : @"fixture"), @"home_source",
+                     [NSNumber numberWithInteger:homeAge], @"home_age_s",
                      nil]);
 
     [self postResult:[[[IMDBProtocolResult alloc] initWithBody:body
                                                           ctype:ctype
                                                          status:status] autorelease]];
+
+    // Only now, with this answer already handed over, is the refresh queued. It
+    // lands at the back of the same serial queue, so the search, title pages and
+    // posters the app asked for first are served first.
+    if (!gHomeRefreshQueued && (homeAge < 0 || homeAge > kHomeMaxAgeS)) {
+        gHomeRefreshQueued = YES;
+        [self queueHomeRefresh];
+    }
+}
+
+// One refresh per launch, at the back of the fetch queue. Nothing waits on it.
+- (void)queueHomeRefresh {
+    IMDBServeProtocol *me = [self retain];
+    dispatch_async(FetchQueue(), ^{
+        // iOS 6 does not give a dispatch block a pool of its own.
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        [me runHomeRefresh];
+        [me release];
+        [pool release];
+    });
+}
+
+- (void)runHomeRefresh {
+    NSTimeInterval started = [NSDate timeIntervalSinceReferenceDate];
+    NSArray *live = LiveWideReleases();
+    NSInteger ms = (NSInteger)(([NSDate timeIntervalSinceReferenceDate] - started) * 1000.0);
+    if ([live count]) {
+        NSTimeInterval now = (NSTimeInterval)time(NULL);
+        HomeCacheSet(live, now, @"refresh");
+        HomeCacheWrite(live, now);
+    }
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+               @"home_refresh", @"event",
+               [NSNumber numberWithUnsignedInteger:[live count]], @"count",
+               [NSNumber numberWithInteger:ms], @"ms",
+               ProbeISO8601(), @"ts",
+               [NSNumber numberWithInt:(int)getpid()], @"pid",
+               nil]);
 }
 
 // Worker thread: try the live host, log which side answered, deliver either way.
