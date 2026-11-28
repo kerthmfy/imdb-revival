@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.33-comingsoon"
+#define kBuildTag @"4.34-tapprobe"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -3586,6 +3586,8 @@ static void InstallDataWrapperAccessorHooks(void) {
 // header, so they are declared rather than imported.
 @interface NSObject (IMTapProbe)
 - (id)titleForIndexPath:(id)indexPath;
++ (id)titleControllerForTitle:(id)title;
+- (id)rawType;
 @end
 
 // The front page builds this widget from the config layout, so "is it given data"
@@ -3644,6 +3646,21 @@ static void InstallDataWrapperAccessorHooks(void) {
         [d setObject:[NSNumber numberWithBool:
                       [self respondsToSelector:@selector(pushControllerForTitle:animated:)]]
               forKey:@"widget_has_push"];
+        // What the title carries, and what the factory makes of it. Measured on
+        // the binary first: +titleControllerForTitle: branches on device idiom
+        // only, and +[IMTabletTitlePageViewController titleControllerWithTitle:]
+        // is just alloc + initWithTitle:, so a nil controller should be
+        // impossible. This line proves or disproves that at runtime.
+        if ([title respondsToSelector:@selector(rawType)]) {
+            id rt = [(id)title rawType];
+            [d setObject:(rt ? [rt description] : @"nil") forKey:@"rawType"];
+        }
+        Class factory = NSClassFromString(@"IMViewControllerFactory");
+        [d setObject:(factory ? @"yes" : @"no") forKey:@"factory_found"];
+        if (factory) {
+            id vc = [factory titleControllerForTitle:title];
+            [d setObject:(vc ? NSStringFromClass([vc class]) : @"nil") forKey:@"factory_controller"];
+        }
         ProbeEmit(d);
     }
     %orig;
