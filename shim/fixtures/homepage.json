@@ -11,8 +11,7 @@
  },
  "trailers": [],
  "wideReleaseTitles": {
-  "label": "Wide Releases",
-  "list": [
+  "wideReleaseTitles": [
    {
     "tconst": "tt1320253",
     "type": "feature",

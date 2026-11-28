@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.29-homecache"
+#define kBuildTag @"4.30-wideshape"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -2381,17 +2381,23 @@ static NSArray *LiveWideReleases(void) {
 // payload — including the @jstlMeta refresh ServeRoute already did — alone. A
 // failed lookup returns the body untouched, so the archive list is the fallback
 // rather than an empty row.
+//
+// The shape is not a guess: the app's own metadata says
+// IMHomepageResponse.wideReleaseTitles is an id<IMShowtimesInWideReleaseResource>,
+// and that protocol's single member is a read-only `NSArray *wideReleaseTitles`.
+// So the value is an object carrying the list under its own name — the same
+// pattern as the sibling key `trailers` (id<IMHomepageTrailersResource>, which
+// declares only `-trailers`). A flat {label, list} answers `-wideReleaseTitles`
+// with nil, which draws the section header and no cells: exactly the blank row
+// that 4.28 and 4.29 produced.
 static NSData *InjectWideReleases(NSData *body, NSArray *live, NSInteger *countOut) {
     if (![live count] || ![body length]) return body;
     id root = [NSJSONSerialization JSONObjectWithData:body
                                              options:NSJSONReadingMutableContainers
                                                error:NULL];
     if (![root isKindOfClass:[NSMutableDictionary class]]) return body;
-    [(NSMutableDictionary *)root setObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                                            @"Wide Releases", @"label",
-                                            live, @"list",
-                                            nil]
-                                    forKey:@"wideReleaseTitles"];
+    NSDictionary *resource = [NSDictionary dictionaryWithObject:live forKey:@"wideReleaseTitles"];
+    [(NSMutableDictionary *)root setObject:resource forKey:@"wideReleaseTitles"];
     NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
     if (!out) return body;
     if (countOut) *countOut = [live count];

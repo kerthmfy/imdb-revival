@@ -248,10 +248,28 @@ no archived body:
 trailers, wideReleaseTitles, nativeAdArticles   (the three collections IMHomepageResponse exposes)
 ```
 
-All three are empty on purpose. Filling them with real titles (top level, and again under
-`data.homepage` / `data.render` / other container keys) produced a 200 the app accepted but no
-widget content and no follow-up requests, so the template's real contract is still unknown; the
-file exists to remove the `-1001` timeout, not to render a page.
+The three collections' contract, read out of the 3.4.2 binary (armv7, `IMDb` 8.9 MB) rather than
+guessed: `IMHomepageResponse` declares
+
+```
+- (id<IMShowtimesInWideReleaseResource>)wideReleaseTitles   // id in the metadata
+- (id<IMHomepageTrailersResource>)trailers
+- (NSArray *)nativeAdArticles
+```
+
+and each resource protocol requires exactly one member with the same name as its key
+(`IMShowtimesInWideReleaseResource` -> a read-only `NSArray *wideReleaseTitles`;
+`IMHomepageTrailersResource` -> `-trailers`). So the value is an **object carrying the array under
+its own name**, not a flat list:
+
+```
+"wideReleaseTitles": { "wideReleaseTitles": [ {tconst,title,year,type,image{url,width,height}}, ... ] }
+```
+
+A flat `{label, list}` (4.27–4.29) answers `-wideReleaseTitles` with nil, which draws the In
+Theaters section header and no cells — the blank row the owner saw. All three keys stay empty in
+the committed fixture apart from a fallback list of archive titles; the tweak injects the live
+one. The file also exists to remove the `-1001` timeout.
 
 ## fixtures/title-auxiliary.json
 
