@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.35-tconstid"
+#define kBuildTag @"4.36-comingsoon"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -1637,6 +1637,89 @@ static void ImageCachePut(NSString *key, NSData *body, NSString *ctype) {
     [gImgCacheLock unlock];
 }
 
+// The Coming Soon row is its own route, not a homepage collection. Read out of
+// -[IMDbEngine comingSoon] (imp 0x2969b1, Thumb): it asks IMAppServerClient
+// -operationForPath:@"/feature/comingsoon" params:{country: comingSoonRegion}
+// timerName:@"comingSoon" and sets response model class IMComingSoonAppResponse —
+// so it is an app.imdb.com route and the archived envelope (exp/data/copyright)
+// is exactly what the client parses. IMComingSoonWidget's own -loadOperation is
+// [[IMDbEngine sharedEngine] comingSoon], so nothing else is requested for it.
+static BOOL IsComingSoonRequest(NSURLRequest *request) {
+    NSString *path = request.URL.path;
+    if (!path) return NO;
+    if (![path isEqualToString:@"/feature/comingsoon"]) return NO;
+    return IMDBHostMatches(request.URL.host);
+}
+
+// One formatter for the release-date tokens, in UTC so a shifted date cannot
+// land on the previous day through a timezone offset.
+static NSDateFormatter *YmdFormatter(void) {
+    static NSDateFormatter *f = nil;
+    if (!f) {
+        f = [[NSDateFormatter alloc] init];
+        [f setDateFormat:@"yyyy-MM-dd"];
+        [f setTimeZone:[NSTimeZone timeZoneForSecondsFromGMT:0]];
+        [f setLocale:[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease]];
+    }
+    return f;
+}
+
+// -[IMComingSoonWidget handleResponse:] drops release-date groups whose date is
+// not in the future: -[IMComingSoonReleaseDate date] is
+// [IMDateFormatters ymdDateFormatter dateFromString:self.token], and that date is
+// compared against today, oldest group first, with -removeObjectAtIndex: while it
+// is not later. The archived payload is from 2010-2011, so every group would be
+// dropped and the row would draw its header and no cells.
+//
+// The archive's spacing is weekly and worth keeping, so the whole calendar moves
+// forward by whole weeks: the first group lands within the next seven days and
+// the relative gaps between groups are unchanged. Nothing else is rewritten.
+static BOOL ShiftComingSoonDates(NSMutableDictionary *root) {
+    id data = [root objectForKey:@"data"];
+    if (![data isKindOfClass:[NSMutableDictionary class]]) return NO;
+    id wrap = [(NSMutableDictionary *)data objectForKey:@"list"];
+    if (![wrap isKindOfClass:[NSMutableDictionary class]]) return NO;
+    id groups = [(NSMutableDictionary *)wrap objectForKey:@"list"];
+    if (![groups isKindOfClass:[NSArray class]] || ![groups count]) return NO;
+
+    NSDateFormatter *fmt = YmdFormatter();
+    NSDate *first = nil;
+    for (id g in (NSArray *)groups) {
+        if (![g isKindOfClass:[NSMutableDictionary class]]) continue;
+        id t = [(NSMutableDictionary *)g objectForKey:@"token"];
+        if ([t isKindOfClass:[NSString class]] && [fmt dateFromString:t]) {
+            first = [fmt dateFromString:t];
+            break;
+        }
+    }
+    if (!first) return NO;
+    NSDate *today = [fmt dateFromString:[fmt stringFromDate:[NSDate date]]];
+    if (!today) return NO;
+
+    NSInteger shift = 0;
+    NSTimeInterval lag = [today timeIntervalSinceDate:first];
+    if (lag > 0) {
+        // Round up to a whole number of weeks, so group 0 is 1-7 days out.
+        shift = (NSInteger)(lag / (7.0 * 86400.0) + 0.99999) * 7;
+    }
+
+    NSUInteger moved = 0;
+    for (id g in (NSArray *)groups) {
+        if (![g isKindOfClass:[NSMutableDictionary class]]) continue;
+        NSMutableDictionary *gd = (NSMutableDictionary *)g;
+        id t = [gd objectForKey:@"token"];
+        if (![t isKindOfClass:[NSString class]] || ![fmt dateFromString:t]) continue;
+        NSDate *d = [fmt dateFromString:t];
+        NSString *ymd = [fmt stringFromDate:
+                         [d dateByAddingTimeInterval:(NSTimeInterval)shift * 86400.0]];
+        if (![ymd length]) continue;
+        [gd setObject:ymd forKey:@"token"];
+        [gd setObject:[NSString stringWithFormat:@"Release date: %@", ymd] forKey:@"label"];
+        moved++;
+    }
+    return moved > 0;
+}
+
 static BOOL IsDashRoute(NSString *path) {
     return ([path rangeOfString:@"maindetails"].location != NSNotFound);
 }
@@ -1650,6 +1733,7 @@ static NSString *RouteNameForRequest(NSURLRequest *request) {
     if (IsHomepageRequest(request)) return @"homepage.json";
     if (IsTitleAuxRequest(request)) return @"title-auxiliary.json";
     if (IsAppConfigRequest(request)) return ConfigOff() ? nil : @"app-config-ipad.json";
+    if (IsComingSoonRequest(request)) return @"comingsoon.json";
 
     if ([path isEqualToString:@"/hello"]) return @"hello.json";
     // The title page's cast list (and the actor photos) comes from this route,
@@ -1800,6 +1884,29 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
     // per request. 4.33 ships the upstream file first (the rollback test), and
     // the variant with the cs widget is swapped in on the device later.
     if ([name isEqualToString:@"app-config-ipad.json"]) {
+        *statusOut = 200;
+        return raw;
+    }
+
+    // Coming Soon: the archive's release dates are all years in the past, which
+    // is exactly the condition the widget drops groups on, so the served copy has
+    // the calendar moved forward (see ShiftComingSoonDates). `exp` is refreshed
+    // here as it is for every other JSON route.
+    if ([name isEqualToString:@"comingsoon.json"]) {
+        id croot = [NSJSONSerialization JSONObjectWithData:raw
+                                                   options:NSJSONReadingMutableContainers
+                                                     error:NULL];
+        if ([croot isKindOfClass:[NSMutableDictionary class]]) {
+            NSMutableDictionary *cd = (NSMutableDictionary *)croot;
+            [cd setObject:[NSNumber numberWithLongLong:(long long)time(NULL) + 3600]
+                   forKey:@"exp"];
+            ShiftComingSoonDates(cd);
+            NSData *cout = [NSJSONSerialization dataWithJSONObject:cd options:0 error:NULL];
+            if (cout) {
+                *statusOut = 200;
+                return cout;
+            }
+        }
         *statusOut = 200;
         return raw;
     }
