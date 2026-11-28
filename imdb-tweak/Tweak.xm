@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.21-threadredir"
+#define kBuildTag @"4.22-imgsized"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -1549,20 +1549,65 @@ static NSURL *LiveImageURL(NSURLRequest *request) {
     }
     path = [@"/images/" stringByAppendingString:
             StripSizingSuffix([path substringFromIndex:[@"/images/" length]])];
-    // Whatever variant the app asked for, ask Amazon for that width. Matching only
-    // `_V1_.jpg` missed the `_V1_SX..`/`_V1_CR..` shapes, which is how a search row
-    // ended up served a 1,056,435-byte original.
-    if (wantWidth > 0) {
-        NSRange v = [path rangeOfString:@"._V1_" options:NSBackwardsSearch];
-        if (v.location == NSNotFound) v = [path rangeOfString:@"_V1_" options:NSBackwardsSearch];
-        if (v.location != NSNotFound) {
-            path = [NSString stringWithFormat:@"%@._V1_SX%ld.jpg",
-                    [path substringToIndex:v.location], (long)wantWidth];
-        }
+    // Always name a width: the strip above leaves `...@._V1.jpg`, so the seam to
+    // hang `_SX` on is `._V1`, not `._V1_` — looking for the latter matched
+    // nothing and every image was fetched as the original (1.5 MB a poster).
+    // Posters arrive with no `_SX` at all, so they get a default width instead.
+    NSInteger want = wantWidth > 0 ? wantWidth : 320;
+    if (want > 500) want = 500;
+    NSRange v = [path rangeOfString:@"._V1" options:NSBackwardsSearch];
+    if (v.location != NSNotFound) {
+        path = [NSString stringWithFormat:@"%@._V1_SX%ld.jpg",
+                [path substringToIndex:v.location], (long)want];
+    } else if ([path hasSuffix:@".jpg"]) {
+        path = [NSString stringWithFormat:@"%@._SX%ld.jpg",
+                [path substringToIndex:[path length] - 4], (long)want];
     }
     NSString *s = [NSString stringWithFormat:@"https://m.media-amazon.com%@%@", path,
                    [query length] ? [@"?" stringByAppendingString:query] : @""];
     return [NSURL URLWithString:s];
+}
+
+// The same portrait and poster are asked for again on every open of a page, and a
+// sized JPEG is a few KB, so keep the recent ones. Bounded twice over: a 512 MB
+// device cannot hold a gallery, and one big entry is not worth caching at all.
+// Only the image worker (one serial queue) touches this, so the first initialise
+// cannot race.
+static NSMutableDictionary *gImgCache = nil;
+static NSLock *gImgCacheLock = nil;
+static const NSUInteger kImgCacheMax = 24;
+static const NSUInteger kImgCacheMaxBytes = 256 * 1024;
+
+static void ImageCacheEnsure(void) {
+    if (gImgCache) return;
+    gImgCacheLock = [[NSLock alloc] init];
+    gImgCache = [[NSMutableDictionary alloc] init];
+}
+
+static NSDictionary *ImageCacheGet(NSString *key) {
+    if (!key) return nil;
+    ImageCacheEnsure();
+    NSDictionary *hit = nil;
+    [gImgCacheLock lock];
+    hit = [[[gImgCache objectForKey:key] retain] autorelease];
+    [gImgCacheLock unlock];
+    return hit;
+}
+
+static void ImageCachePut(NSString *key, NSData *body, NSString *ctype) {
+    if (!key || ![body length] || [body length] > kImgCacheMaxBytes) return;
+    ImageCacheEnsure();
+    [gImgCacheLock lock];
+    if ([gImgCache count] >= kImgCacheMax) {
+        NSArray *all = [gImgCache allKeys];
+        [gImgCache removeObjectsForKeys:[all subarrayWithRange:NSMakeRange(0, 8)]];
+    }
+    [gImgCache setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                          body, @"body",
+                          (ctype ? ctype : @"image/jpeg"), @"ctype",
+                          nil]
+                  forKey:key];
+    [gImgCacheLock unlock];
 }
 
 static BOOL IsDashRoute(NSString *path) {
@@ -2285,16 +2330,11 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
     NSData *body;
     NSString *ctype;
     NSInteger status;
-    NSURLRequest *redirect;
-    NSURLResponse *redirectResponse;
 }
 - (id)initWithBody:(NSData *)b ctype:(NSString *)c status:(NSInteger)s;
-- (id)initWithRedirect:(NSURLRequest *)request response:(NSURLResponse *)response;
 - (NSData *)body;
 - (NSString *)ctype;
 - (NSInteger)status;
-- (NSURLRequest *)redirect;
-- (NSURLResponse *)redirectResponse;
 @end
 
 @implementation IMDBProtocolResult
@@ -2308,27 +2348,15 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
     return self;
 }
 
-- (id)initWithRedirect:(NSURLRequest *)request response:(NSURLResponse *)response {
-    if ((self = [super init])) {
-        redirect = [request retain];
-        redirectResponse = [response retain];
-    }
-    return self;
-}
-
 - (void)dealloc {
     [body release];
     [ctype release];
-    [redirect release];
-    [redirectResponse release];
     [super dealloc];
 }
 
 - (NSData *)body { return body; }
 - (NSString *)ctype { return ctype; }
 - (NSInteger)status { return status; }
-- (NSURLRequest *)redirect { return redirect; }
-- (NSURLResponse *)redirectResponse { return redirectResponse; }
 
 @end
 
@@ -2375,19 +2403,6 @@ static NSArray *DeliveryModes(void) {
     if (_stopped) return;
     id client = [self client];
     @try {
-        if ([result redirect]) {
-            [client URLProtocol:self
-          wasRedirectedToRequest:[result redirect]
-               redirectResponse:[result redirectResponse]];
-            // The redirected request is a load of its own; this instance is done
-            // with and must be closed, which is how Apple's own sample does it.
-            [client URLProtocol:self didFailWithError:
-             [NSError errorWithDomain:NSURLErrorDomain
-                                 code:NSURLErrorCancelled
-                             userInfo:nil]];
-            return;
-        }
-
         NSData *b = [result body] ? [result body] : [NSData data];
         NSDictionary *headers = ResponseHeaders([result ctype], [b length]);
         NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:[[self request] URL]
@@ -2494,8 +2509,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         return;
     }
 
-    // Photos: answered with a redirect, so the app loads the JPEG itself instead
-    // of this build holding, decoding and delivering it between two threads.
+    // Photos: relayed at the width the app draws, on the fetch queue.
     if (IsImageRequest(request)) {
         [self scheduleWork:@selector(runImage:) withRequest:request];
         return;
@@ -2533,11 +2547,13 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     _stopped = YES;
 }
 
-// Worker thread: photos are answered with a redirect to the https origin that
-// still serves them, and the app loads the JPEG itself over the same TLS stack it
-// uses for every other request. Relaying those bytes through here is what
-// crashed: a JPEG decoded on our own stack, delivered across threads, on a device
-// one allocation away from a jetsam.
+// Worker thread: relay the photo at the size the app draws. A 302 to the https
+// origin was tried first and the app never rendered it — it asks for the image,
+// gets a redirect, and shows nothing — so the bytes come through here again. What
+// is different from the build that crashed is the size and the thread: the origin
+// is asked for the width in the URL (a row wants 4 KB, not the 1.5 MB original),
+// and -postResult: hands the result to the client on its own thread. Nothing is
+// decoded here at all; the app decodes it as it always did.
 - (void)runImage:(NSURLRequest *)request {
     NSURL *live = LiveImageURL(request);
     if (!live) {
@@ -2547,30 +2563,43 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         return;
     }
 
-    NSMutableURLRequest *hop = [[[NSMutableURLRequest alloc] initWithURL:live] autorelease];
-    [hop setValue:@"IMDb/3.4.2 (iPad; iPhone OS 6.1.3)" forHTTPHeaderField:@"User-Agent"];
-    // The hop is loaded by the system loader; it must not be claimed back.
-    [NSURLProtocol setProperty:[NSNumber numberWithBool:YES] forKey:kServedKey inRequest:hop];
+    NSString *key = [live absoluteString];
+    NSString *source = @"image-live";
+    NSInteger status = 0;
+    NSString *ctype = nil;
+    NSString *err = nil;
+    NSData *body = nil;
 
-    NSDictionary *headers = [NSDictionary dictionaryWithObjectsAndKeys:
-                             [live absoluteString], @"Location",
-                             @"image/jpeg", @"Content-Type",
-                             @"0", @"Content-Length",
-                             nil];
-    NSHTTPURLResponse *resp = [[[NSHTTPURLResponse alloc] initWithURL:[request URL]
-                                                          statusCode:302
-                                                         HTTPVersion:@"HTTP/1.1"
-                                                        headerFields:headers] autorelease];
+    NSDictionary *hit = ImageCacheGet(key);
+    if (hit) {
+        body = [hit objectForKey:@"body"];
+        ctype = [hit objectForKey:@"ctype"];
+        status = 200;
+        source = @"image-cache";
+    } else {
+        body = FetchHTTPS(live, 8.0, &status, &ctype, &err);
+        if ([body length] && status == 200) ImageCachePut(key, body, ctype);
+    }
 
-    ProbeLogRequest(request, @"serve",
-                    [NSDictionary dictionaryWithObjectsAndKeys:
-                     @"image-redirect", @"route",
-                     [NSNumber numberWithInteger:302], @"served_status",
-                     [live absoluteString], @"live_url",
-                     nil]);
+    if (![body length] || status != 200) {
+        // An empty 200 makes the loader ask for the same URL again and again.
+        body = [NSData data];
+        status = 404;
+        source = err ? @"image-failed" : @"image-empty";
+    }
+    if (!ctype) ctype = @"image/jpeg";
 
-    [self postResult:[[[IMDBProtocolResult alloc] initWithRedirect:hop
-                                                          response:resp] autorelease]];
+    NSMutableDictionary *extra = [NSMutableDictionary dictionary];
+    [extra setObject:source forKey:@"route"];
+    [extra setObject:[NSNumber numberWithInteger:status] forKey:@"served_status"];
+    [extra setObject:[NSNumber numberWithUnsignedInteger:[body length]] forKey:@"served_bytes"];
+    [extra setObject:key forKey:@"live_url"];
+    if (err) [extra setObject:err forKey:@"live_error"];
+    ProbeLogRequest(request, @"serve", extra);
+
+    [self postResult:[[[IMDBProtocolResult alloc] initWithBody:body
+                                                          ctype:ctype
+                                                         status:status] autorelease]];
 }
 
 // Worker thread: try the live host, log which side answered, deliver either way.
