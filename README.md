@@ -453,6 +453,34 @@ kept only as a diagnostic for measuring what the device itself can handshake wit
 Both the Mac and the iPad are on DHCP here — re-check `ipconfig getifaddr en0` before wiring the
 device, since the shim host address has already moved once.
 
+### 4.46 — the Overview reads the zulu half, and the halves delegate
+
+With `resource` in place (4.44) the class gate fired on every title and still reported
+`has_text:false` for `IMTitleMaindetailsAggregatedResponse` while the body carried a 147-character
+synopsis. The class's own table answers it:
+
+```
+-bestPlot     imp 0x2b1061   -> [self zulu] bestPlot
+-plotOutline  imp 0x2b10a9   -> [self zulu] plotOutline
+-hasMorePlot  imp 0x2b1e05   -> [self app]  hasMorePlot
+```
+
+`IMTitleMaindetailsAggregatedResponse` is a container with `app` and `zulu` halves, assigned by class in
+`-initWithResponses:`. The **zulu** half is the one that carries the synopsis, and its body is not
+`md-2012.json`: `-[IMDbEngine zuluDetailsForTitle:]` (imp `0x299891`) builds a request from
+`titlePageConfigData[@"jstl"]`, i.e. the **title-auxiliary template** — and `IMZuluResponse
+-keyForDataDictionaryInResponse` (imp `0x2a9ed9`) returns the literal `"resource"`, so it reads
+`rawData[resource][plot][outline]`.
+
+So the plot resolves against the auxiliary body's `resource`, one half removed from the maindetails body
+the synopsis is written to. The auxiliary body now carries `resource` too (4.44), and `plotOutline` /
+`bestPlot` on the aggregated class are hooked: when the half they delegate to has no text, they fall
+back to the other half and log `{event:"plotwidget", where:"halfText", selector, len}`. That makes the
+Overview draw from whichever half actually holds the synopsis instead of depending on both being
+populated at the same moment.
+
+Build `4.46-plotfallback`. Not yet confirmed on the glass.
+
 ### 4.44 — `responseData` reads `resource`, and that is why the Overview was empty
 
 4.41 got the synopsis into the payload and the section stayed blank, so the probe went on the widget

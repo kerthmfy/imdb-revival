@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.45-plugshape"
+#define kBuildTag @"4.46-plotfallback"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -4396,6 +4396,68 @@ static BOOL PlotWidgetHasText(id data) {
     }
     ProbeEmit(d);
     return v;
+}
+
+%end
+
+// The title page's model is IMTitleMaindetailsAggregatedResponse, which is a
+// container with two halves: `app` (the maindetails body) and `zulu` (the
+// title-auxiliary body, fetched by -[IMDbEngine zuluDetailsForTitle:] from the
+// template path named in the app config). Its getters delegate —
+// `-plotOutline` and `-bestPlot` to `[self zulu]`, `-hasMorePlot` to `[self app]`
+// — so when the zulu half is missing or carries no synopsis the Overview has no
+// text at all, even though the app half is full of it. These getters look in the
+// half that should have it first, then the other one.
+static id PlotValueFromHalves(id object, NSString *selectorName) {
+    if (!object) return nil;
+    SEL sel = NSSelectorFromString(selectorName);
+    NSArray *halves = [NSArray arrayWithObjects:
+                       ([object respondsToSelector:@selector(zulu)] ? [object performSelector:@selector(zulu)] : nil),
+                       ([object respondsToSelector:@selector(app)] ? [object performSelector:@selector(app)] : nil),
+                       nil];
+    for (id half in halves) {
+        if (![half respondsToSelector:sel]) continue;
+        id v = [half performSelector:sel];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) {
+            ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+                       @"plotwidget", @"event", @"halfText", @"where",
+                       ProbeISO8601(), @"ts",
+                       [NSNumber numberWithInt:(int)getpid()], @"pid",
+                       selectorName, @"selector",
+                       ([v isKindOfClass:[NSString class]]
+                        ? [NSNumber numberWithUnsignedInteger:[(NSString *)v length]] : @"not-a-string"), @"len",
+                       nil]);
+            return v;
+        }
+        if (v && ![v isKindOfClass:[NSString class]] && [v respondsToSelector:@selector(objectForKey:)]) {
+            id outline = [(NSDictionary *)v objectForKey:@"outline"];
+            if (![outline isKindOfClass:[NSString class]]) outline = [(NSDictionary *)v objectForKey:@"summary"];
+            if ([outline isKindOfClass:[NSString class]] && [outline length]) return v;
+        }
+    }
+    return nil;
+}
+
+%hook IMTitleMaindetailsAggregatedResponse
+
+- (id)plotOutline {
+    id v = %orig;
+    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return v;
+    id fallback = PlotValueFromHalves(self, @"plotOutline");
+    return fallback ? fallback : v;
+}
+
+- (id)bestPlot {
+    id v = %orig;
+    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return v;
+    if ([v respondsToSelector:@selector(objectForKey:)]) {
+        id outline = [(NSDictionary *)v objectForKey:@"outline"];
+        if ([outline isKindOfClass:[NSString class]] && [outline length]) return v;
+    }
+    id fallback = PlotValueFromHalves(self, @"bestPlot");
+    if (fallback) return fallback;
+    id outline = PlotValueFromHalves(self, @"plotOutline");
+    return (outline ? outline : v);
 }
 
 %end
