@@ -2,12 +2,11 @@
 
 <img src="imdb-tweak/icon/icon-512.png" width="128" align="right" alt="IMDb Revival icon">
 
-A jailbreak tweak that brings the **IMDb 3.4.2** app back to life on **iOS 6**.
+A tweak that brings the **IMDb 3.4.2** app back to life on **iOS 6**.
 
-IMDb shut down the servers this old app talks to, so today it opens to blank screens and
-errors. IMDb Revival answers the app's requests from inside the app itself, using the free
-**TMDB** and **OMDb** movie databases, in the exact formats the app expects. The app does not
-know anything changed.
+IMDb shut down the servers this old app talks to, today it opens to blank screens and
+errors. IMDb Revival answers the app's requests from inside the app itself, using
+**TMDB** and **OMDb's** databases, in the exact formats the app expects.
 
 ## What works
 
@@ -39,8 +38,8 @@ Tapping any poster or person opens its page, so you can browse from title to act
 ## Requirements
 
 - A jailbroken device on **iOS 6**. Tested on an **iPad** with iOS 6.1.3. The iPhone version of
-  the app is untested.
-- The **IMDb 3.4.2** app, from your own purchase history or backup. It is not included here.
+  the app is currently a work in progress.
+- The **IMDb 3.4.2** app, you can search one up or use veteris.
 - These packages from Cydia:
   - **Mobile Substrate**;
   - **PreferenceLoader**;
