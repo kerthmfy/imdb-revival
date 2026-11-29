@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.38-comingsoon-trim"
+#define kBuildTag @"4.39-hero"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -272,7 +272,8 @@ static NSData *FetchHTTPS(NSURL *url, NSTimeInterval timeout, NSInteger *statusO
                           NSString **ctypeOut, NSString **errOut);
 static NSString *APIKey(NSString *name);
 static NSString *TmdbString(id root, NSString *key);
-static NSArray *FetchLiveComingSoon(void);
+static NSArray *UpcomingMovies(void);
+static NSArray *ComingSoonGroupsFrom(NSArray *movies);
 static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                           NSInteger *statusOut, NSString **routeOut, NSString **ctypeOut);
 static NSString *FirstWidgetTitleIn(id node);
@@ -1575,7 +1576,11 @@ static NSURL *LiveImageURL(NSURLRequest *request) {
     if ([path hasPrefix:@"/images/tmdb/"]) {
         NSString *file = [path substringFromIndex:[@"/images/tmdb/" length]];
         file = StripSizingSuffix(file);
-        NSString *bucket = (wantWidth > 0 && wantWidth <= 92) ? @"w92" : @"w185";
+        // A row wants a small file; the hero band is full width and would be a
+        // blur at w185, so wide requests get TMDB's largest standard bucket.
+        NSString *bucket = @"w185";
+        if (wantWidth > 0 && wantWidth <= 92) bucket = @"w92";
+        else if (wantWidth > 300) bucket = @"w780";
         return [NSURL URLWithString:[NSString stringWithFormat:
                                      @"https://image.tmdb.org/t/p/%@/%@", bucket, file]];
     }
@@ -1751,7 +1756,24 @@ static const NSInteger kComingSoonMaxEntries = 8;
 static const NSTimeInterval kComingSoonBudgetS = 12.0;
 
 // Published dates only: TMDB lists announced films with an empty release_date.
-static NSArray *FetchLiveComingSoon(void) {
+// One list request plus one id lookup per film, cached for the launch: the hero
+// carousel at the top of the home screen and the Coming Soon row are the same
+// upcoming films, so they share this answer instead of each fetching it.
+static NSArray *gUpcoming = nil;
+static BOOL gUpcomingTried = NO;
+
+static NSDictionary *TmdbImage(NSString *file, NSInteger width, NSInteger height) {
+    if (![file length]) return nil;
+    return [NSDictionary dictionaryWithObjectsAndKeys:
+            [@"http://ia.media-imdb.com/images/tmdb/" stringByAppendingString:file], @"url",
+            [NSNumber numberWithInteger:width], @"width",
+            [NSNumber numberWithInteger:height], @"height", nil];
+}
+
+static NSArray *UpcomingMovies(void) {
+    if (gUpcoming || gUpcomingTried) return gUpcoming;
+    gUpcomingTried = YES;
+
     NSString *key = APIKey(@"TMDBAPIKey");
     if (![key length]) return nil;
 
@@ -1766,7 +1788,7 @@ static NSArray *FetchLiveComingSoon(void) {
     NSDateFormatter *fmt = YmdFormatter();
     NSString *today = [fmt stringFromDate:[NSDate date]];
     NSTimeInterval deadline = [NSDate timeIntervalSinceReferenceDate] + kComingSoonBudgetS;
-    NSMutableDictionary *byDate = [NSMutableDictionary dictionary];
+    NSMutableArray *out = [NSMutableArray array];
     NSInteger made = 0;
 
     for (id r in results) {
@@ -1797,28 +1819,53 @@ static NSArray *FetchLiveComingSoon(void) {
 
         NSMutableDictionary *e = [NSMutableDictionary dictionary];
         [e setObject:tconst forKey:@"tconst"];
-        [e setObject:@"feature" forKey:@"type"];
         [e setObject:title forKey:@"title"];
         // The year is the release year, so a card can no longer contradict the
         // date above it the way the archive's 2010 titles did.
         [e setObject:[date substringToIndex:4] forKey:@"year"];
+        [e setObject:date forKey:@"date"];
         NSString *poster = TmdbString(r, @"poster_path");
         if ([poster hasPrefix:@"/"]) poster = [poster substringFromIndex:1];
-        if ([poster length]) {
-            [e setObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                          [@"http://ia.media-imdb.com/images/tmdb/"
-                           stringByAppendingString:poster], @"url",
-                          [NSNumber numberWithInt:336], @"width",
-                          [NSNumber numberWithInt:500], @"height", nil]
-                  forKey:@"image"];
-        }
+        if ([poster length]) [e setObject:poster forKey:@"poster"];
+        // The hero band is full width; a wide still fits it, the portrait poster
+        // does not. A film with no backdrop yet keeps its poster.
+        NSString *backdrop = TmdbString(r, @"backdrop_path");
+        if ([backdrop hasPrefix:@"/"]) backdrop = [backdrop substringFromIndex:1];
+        if ([backdrop length]) [e setObject:backdrop forKey:@"backdrop"];
+        [out addObject:e];
+        made++;
+    }
+    if (![out count]) return nil;
+    gUpcoming = [out retain];
+    return gUpcoming;
+}
+
+// The Coming Soon row groups the same films by release date; a card carries the
+// poster, in the entry shape the widget already parses (tconst/type/title/year/
+// image).
+static NSArray *ComingSoonGroupsFrom(NSArray *movies) {
+    NSMutableDictionary *byDate = [NSMutableDictionary dictionary];
+    for (id m in movies) {
+        if (![m isKindOfClass:[NSDictionary class]]) continue;
+        NSString *date = [m objectForKey:@"date"];
+        NSString *tconst = [m objectForKey:@"tconst"];
+        NSString *title = [m objectForKey:@"title"];
+        if (![date length] || ![tconst length] || ![title length]) continue;
+
+        NSMutableDictionary *e = [NSMutableDictionary dictionary];
+        [e setObject:tconst forKey:@"tconst"];
+        [e setObject:@"feature" forKey:@"type"];
+        [e setObject:title forKey:@"title"];
+        [e setObject:[m objectForKey:@"year"] forKey:@"year"];
+        NSDictionary *image = TmdbImage([m objectForKey:@"poster"], 336, 500);
+        if (image) [e setObject:image forKey:@"image"];
+
         NSMutableArray *bucket = [byDate objectForKey:date];
         if (!bucket) {
             bucket = [NSMutableArray array];
             [byDate setObject:bucket forKey:date];
         }
         [bucket addObject:e];
-        made++;
     }
     if (![byDate count]) return nil;
 
@@ -2529,23 +2576,28 @@ static NSString *HomeCachePath(void) {
 
 // Only the fetch queue touches these, so they need no lock.
 static NSArray *gHomeList = nil;
+static NSArray *gHomeHero = nil;
 static NSTimeInterval gHomeFetched = 0;
 static NSString *gHomeSource = nil;
 static BOOL gHomeRefreshQueued = NO;
 
 static const NSInteger kHomeMaxAgeS = 12 * 3600;
 
-static void HomeCacheSet(NSArray *list, NSTimeInterval fetched, NSString *source) {
+static void HomeCacheSet(NSArray *list, NSArray *hero, NSTimeInterval fetched, NSString *source) {
     if (list != gHomeList) {
         [gHomeList release];
         gHomeList = [list retain];
+    }
+    if (hero != gHomeHero) {
+        [gHomeHero release];
+        gHomeHero = [hero retain];
     }
     gHomeFetched = fetched;
     [gHomeSource release];
     gHomeSource = [source copy];
 }
 
-static NSArray *HomeCacheRead(NSTimeInterval *fetchedOut) {
+static NSArray *HomeCacheRead(NSTimeInterval *fetchedOut, NSArray **heroOut) {
     NSString *path = HomeCachePath();
     if (!path) return nil;
     NSData *raw = [NSData dataWithContentsOfFile:path];
@@ -2556,6 +2608,8 @@ static NSArray *HomeCacheRead(NSTimeInterval *fetchedOut) {
                                                          error:NULL];
     if (![root isKindOfClass:[NSDictionary class]]) return nil;
     id list = [(NSDictionary *)root objectForKey:@"list"];
+    id hero = [(NSDictionary *)root objectForKey:@"hero"];
+    if (heroOut) *heroOut = [hero isKindOfClass:[NSArray class]] ? hero : nil;
     if (![list isKindOfClass:[NSArray class]] || ![list count]) return nil;
     id fetched = [(NSDictionary *)root objectForKey:@"fetched"];
     if (fetchedOut) {
@@ -2567,13 +2621,15 @@ static NSArray *HomeCacheRead(NSTimeInterval *fetchedOut) {
 
 // A failed write must never cost the page, so a failure here is silent: the next
 // launch simply refreshes again.
-static void HomeCacheWrite(NSArray *list, NSTimeInterval fetched) {
+static void HomeCacheWrite(NSArray *list, NSArray *hero, NSTimeInterval fetched) {
     NSString *path = HomeCachePath();
-    if (!path || ![list count]) return;
-    NSDictionary *root = [NSDictionary dictionaryWithObjectsAndKeys:
-                          [NSNumber numberWithLongLong:(long long)fetched], @"fetched",
-                          list, @"list",
-                          nil];
+    if (!path || (![list count] && ![hero count])) return;
+    NSMutableDictionary *root = [NSMutableDictionary dictionary];
+    [root setObject:[NSNumber numberWithLongLong:(long long)fetched] forKey:@"fetched"];
+    if ([list count]) [root setObject:list forKey:@"list"];
+    // The hero carousel is the same fetch's other shape, so it rides in this file
+    // instead of a second cache of its own.
+    if ([hero count]) [root setObject:hero forKey:@"hero"];
     NSData *data = [NSPropertyListSerialization dataFromPropertyList:root
                                                              format:NSPropertyListBinaryFormat_v1_0
                                                    errorDescription:NULL];
@@ -2593,14 +2649,21 @@ static NSArray *HomeListForAnswer(NSInteger *ageOut, NSString **sourceOut) {
     if (!loaded) {
         loaded = 1;
         NSTimeInterval fetched = 0;
-        NSArray *disk = HomeCacheRead(&fetched);
-        if (disk) HomeCacheSet(disk, fetched, @"disk");
+        NSArray *hero = nil;
+        NSArray *disk = HomeCacheRead(&fetched, &hero);
+        if (disk || hero) HomeCacheSet(disk, hero, fetched, @"disk");
     }
     if (ageOut) {
         *ageOut = (gHomeFetched > 0) ? (NSInteger)(time(NULL) - (time_t)gHomeFetched) : -1;
     }
     if (sourceOut) *sourceOut = (gHomeSource ? gHomeSource : @"fixture");
     return gHomeList;
+}
+
+// The hero videos resolved with that list, or nil (and the top stays empty).
+static NSArray *HomeHeroForAnswer(void) {
+    HomeListForAnswer(NULL, NULL);
+    return gHomeHero;
 }
 
 static NSArray *LiveWideReleases(void) {
@@ -2723,6 +2786,67 @@ static NSData *InjectWideReleases(NSData *body, NSArray *live, NSInteger *countO
     NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
     if (!out) return body;
     if (countOut) *countOut = [live count];
+    return out;
+}
+
+// The hero carousel at the top of the home screen is `trailers`, and the binary
+// settles its contract: -[IMHomepageResponse trailers] is
+//
+//   [[self rawData] arrayForKey:@"trailers"] wrappedArray:[IMZuluVideo class]
+//
+// and IMZuluVideo's getters read id, image, contentType, videoTitle,
+// durationSeconds, relatedTitles and encodings. Its -slates is derived from
+// -image (a one-element array), and -[IMHeroCarouselWidget posterClicked:] opens
+// relatedName first and relatedTitle otherwise — so the film is what a tap
+// reaches. No encodings are sent on purpose: trailer playback is dead on this
+// device (totaleclips answers 401), and the hero is a poster band here.
+static NSArray *HeroVideosFrom(NSArray *movies) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (id m in movies) {
+        if (![m isKindOfClass:[NSDictionary class]]) continue;
+        NSString *tconst = [m objectForKey:@"tconst"];
+        NSString *title = [m objectForKey:@"title"];
+        if (![tconst hasPrefix:@"tt"] || ![title length]) continue;
+
+        NSString *wide = [m objectForKey:@"backdrop"];
+        NSDictionary *image = TmdbImage(([wide length] ? wide : [m objectForKey:@"poster"]),
+                                        ([wide length] ? 1280 : 336),
+                                        ([wide length] ? 720 : 500));
+        if (!image) continue;
+
+        NSMutableDictionary *related = [NSMutableDictionary dictionary];
+        [related setObject:[NSString stringWithFormat:@"/title/%@/", tconst] forKey:@"id"];
+        [related setObject:title forKey:@"title"];
+        [related setObject:@"movie" forKey:@"titleType"];
+        NSString *year = [m objectForKey:@"year"];
+        if ([year length]) [related setObject:year forKey:@"year"];
+        NSDictionary *poster = TmdbImage([m objectForKey:@"poster"], 336, 500);
+        if (poster) [related setObject:poster forKey:@"image"];
+
+        NSMutableDictionary *v = [NSMutableDictionary dictionary];
+        [v setObject:[NSString stringWithFormat:@"vi%@", tconst] forKey:@"id"];
+        [v setObject:title forKey:@"videoTitle"];
+        [v setObject:@"Trailer" forKey:@"contentType"];
+        [v setObject:[NSNumber numberWithInt:0] forKey:@"durationSeconds"];
+        [v setObject:image forKey:@"image"];
+        [v setObject:[NSArray arrayWithObject:related] forKey:@"relatedTitles"];
+        [out addObject:v];
+    }
+    return [out count] ? out : nil;
+}
+
+// Swaps the empty archived carousel for the live one. A failed lookup leaves the
+// body untouched, so the top is simply empty rather than wrong.
+static NSData *InjectTrailers(NSData *body, NSArray *videos, NSInteger *countOut) {
+    if (![videos count] || ![body length]) return body;
+    id root = [NSJSONSerialization JSONObjectWithData:body
+                                              options:NSJSONReadingMutableContainers
+                                                error:NULL];
+    if (![root isKindOfClass:[NSMutableDictionary class]]) return body;
+    [(NSMutableDictionary *)root setObject:videos forKey:@"trailers"];
+    NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
+    if (!out) return body;
+    if (countOut) *countOut = [videos count];
     return out;
 }
 
@@ -3187,8 +3311,10 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     NSString *route = nil;
     NSString *ctype = nil;
     NSInteger live = 0;
+    NSInteger hero = 0;
     NSData *body = ServeRoute(request, nil, &status, &route, &ctype);
     body = InjectWideReleases(body, known, &live);
+    body = InjectTrailers(body, HomeHeroForAnswer(), &hero);
     if (!body) body = [NSData data];
     if (!ctype) ctype = @"application/json";
 
@@ -3198,6 +3324,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
                      [NSNumber numberWithInteger:status], @"served_status",
                      [NSNumber numberWithUnsignedInteger:[body length]], @"served_bytes",
                      [NSNumber numberWithInteger:live], @"wide_releases",
+                     [NSNumber numberWithInteger:hero], @"hero_videos",
                      (source ? source : @"fixture"), @"home_source",
                      [NSNumber numberWithInteger:homeAge], @"home_age_s",
                      nil]);
@@ -3230,15 +3357,19 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
 - (void)runHomeRefresh {
     NSTimeInterval started = [NSDate timeIntervalSinceReferenceDate];
     NSArray *live = LiveWideReleases();
+    // The hero is the same upcoming list the Coming Soon row uses, so whichever
+    // route asks first pays for it and the other one finds it here.
+    NSArray *hero = HeroVideosFrom(UpcomingMovies());
     NSInteger ms = (NSInteger)(([NSDate timeIntervalSinceReferenceDate] - started) * 1000.0);
-    if ([live count]) {
+    if ([live count] || [hero count]) {
         NSTimeInterval now = (NSTimeInterval)time(NULL);
-        HomeCacheSet(live, now, @"refresh");
-        HomeCacheWrite(live, now);
+        HomeCacheSet(live, hero, now, @"refresh");
+        HomeCacheWrite(live, hero, now);
     }
     ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
                @"home_refresh", @"event",
                [NSNumber numberWithUnsignedInteger:[live count]], @"count",
+               [NSNumber numberWithUnsignedInteger:[hero count]], @"hero",
                [NSNumber numberWithInteger:ms], @"ms",
                ProbeISO8601(), @"ts",
                [NSNumber numberWithInt:(int)getpid()], @"pid",
@@ -3253,11 +3384,11 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     if (!gComingSoonGroups && !gComingSoonTried) {
         gComingSoonTried = YES;
         NSTimeInterval started = [NSDate timeIntervalSinceReferenceDate];
-        NSArray *live = FetchLiveComingSoon();
-        if ([live count]) gComingSoonGroups = [live retain];
+        NSArray *groups = ComingSoonGroupsFrom(UpcomingMovies());
+        if ([groups count]) gComingSoonGroups = [groups retain];
         ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
                    @"comingsoon_fetch", @"event",
-                   [NSNumber numberWithUnsignedInteger:[live count]], @"groups",
+                   [NSNumber numberWithUnsignedInteger:[groups count]], @"groups",
                    [NSNumber numberWithInteger:(NSInteger)(([NSDate timeIntervalSinceReferenceDate]
                                                            - started) * 1000.0)], @"ms",
                    ProbeISO8601(), @"ts",

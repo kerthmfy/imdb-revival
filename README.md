@@ -453,6 +453,26 @@ kept only as a diagnostic for measuring what the device itself can handshake wit
 Both the Mac and the iPad are on DHCP here — re-check `ipconfig getifaddr en0` before wiring the
 device, since the shim host address has already moved once.
 
+### 4.39 — the empty hero carousel gets the upcoming films
+
+Section 0 of the iPad home layout is `IMHeroCarouselWidget` (`vi`), and it was an empty band because
+the payload's `trailers` array is empty. The binary pins the contract:
+`-[IMHomepageResponse trailers]` is `[[self rawData] arrayForKey:@"trailers"] wrappedArray:[IMZuluVideo class]`,
+and `IMZuluVideo` reads `id`, `image`, `contentType`, `videoTitle`, `durationSeconds`, `relatedTitles`
+and `encodings`; its `-slates` is derived from `-image`, and `-[IMHeroCarouselWidget posterClicked:]`
+opens `relatedName` first and `relatedTitle` otherwise.
+
+So the hero is filled from the same TMDB `/movie/upcoming` answer the Coming Soon row uses (one fetch
+per launch, shared): a wide `backdrop_path` where one exists and the poster otherwise, the film as
+`relatedTitle` with `/title/tt…/` so a tap opens the page, and **no `encodings` at all** — trailer
+playback is dead on this device, so there is nothing to play, only a poster band. Wide requests on
+the TMDB image relay now use `w780` instead of `w185`, because a full-width band drawn from a 185 px
+file is a blur.
+
+The videos ride in the existing home cache plist next to the wide-release list (same 12 h TTL, same
+background refresh, no second cache), so the first launch after install fills them and later launches
+draw them immediately.
+
 ### 4.37 — Coming Soon stops advertising 2011 releases
 
 The archived `/feature/comingsoon` payload is IMDb's 2010 list, and 4.36 only moved its calendar
