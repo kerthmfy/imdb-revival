@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.39-hero"
+#define kBuildTag @"4.40-hero2"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -274,6 +274,7 @@ static NSString *APIKey(NSString *name);
 static NSString *TmdbString(id root, NSString *key);
 static NSArray *UpcomingMovies(void);
 static NSArray *ComingSoonGroupsFrom(NSArray *movies);
+static NSArray *HeroVideosFrom(NSArray *movies);
 static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                           NSInteger *statusOut, NSString **routeOut, NSString **ctypeOut);
 static NSString *FirstWidgetTitleIn(id node);
@@ -2660,9 +2661,20 @@ static NSArray *HomeListForAnswer(NSInteger *ageOut, NSString **sourceOut) {
     return gHomeList;
 }
 
-// The hero videos resolved with that list, or nil (and the top stays empty).
+// The hero videos for this answer. The cached ones come first; when the disk
+// list predates the hero (or there is none yet) but the upcoming films are
+// already in memory — the Coming Soon route asks for the same list at launch —
+// the videos are built from those without a second fetch. Never a network call:
+// the home page must not wait, and a cold start simply has an empty top.
 static NSArray *HomeHeroForAnswer(void) {
     HomeListForAnswer(NULL, NULL);
+    if (![gHomeHero count] && [gUpcoming count]) {
+        NSArray *videos = HeroVideosFrom(gUpcoming);
+        if ([videos count]) {
+            HomeCacheSet(gHomeList, videos, gHomeFetched,
+                         (gHomeSource ? gHomeSource : @"live"));
+        }
+    }
     return gHomeHero;
 }
 
@@ -3336,7 +3348,10 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     // Only now, with this answer already handed over, is the refresh queued. It
     // lands at the back of the same serial queue, so the search, title pages and
     // posters the app asked for first are served first.
-    if (!gHomeRefreshQueued && (homeAge < 0 || homeAge > kHomeMaxAgeS)) {
+    // A cache without a hero is one written before 4.39: fresh by age, but it
+    // cannot draw the top, so it is refreshed like a stale one.
+    if (!gHomeRefreshQueued &&
+        (homeAge < 0 || homeAge > kHomeMaxAgeS || ![HomeHeroForAnswer() count])) {
         gHomeRefreshQueued = YES;
         [self queueHomeRefresh];
     }
@@ -3356,10 +3371,18 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
 
 - (void)runHomeRefresh {
     NSTimeInterval started = [NSDate timeIntervalSinceReferenceDate];
-    NSArray *live = LiveWideReleases();
-    // The hero is the same upcoming list the Coming Soon row uses, so whichever
-    // route asks first pays for it and the other one finds it here.
+    // The hero is the same upcoming list the Coming Soon row uses — whichever
+    // route asks first pays for it — and it is the cheap half of this refresh
+    // (one list request plus ids, ~5 s measured, against a dozen for the wide
+    // releases), so it is written as soon as it is ready instead of waiting
+    // behind the box-office lookups.
     NSArray *hero = HeroVideosFrom(UpcomingMovies());
+    if ([hero count]) {
+        NSTimeInterval now = (NSTimeInterval)time(NULL);
+        HomeCacheSet(gHomeList, hero, now, @"refresh");
+        HomeCacheWrite(gHomeList, hero, now);
+    }
+    NSArray *live = LiveWideReleases();
     NSInteger ms = (NSInteger)(([NSDate timeIntervalSinceReferenceDate] - started) * 1000.0);
     if ([live count] || [hero count]) {
         NSTimeInterval now = (NSTimeInterval)time(NULL);
