@@ -464,8 +464,9 @@ The list is now TMDB's `/movie/upcoming`, the host and key the Now in Theaters r
 request returns title, `release_date` and `poster_path` per film, `external_ids` adds the `tconst` a
 card needs in order to open, and the poster is served through the existing
 `ia.media-imdb.com/images/tmdb/` relay. Entries are grouped by release date and sorted, restricted to
-dates later than today (the widget drops the rest anyway), capped at eight within a 12 s budget, and
-cached for 12 h in `Library/Caches/imdb-comingsoon.plist` so later opens of the row are instant.
+dates later than today (the widget drops the rest anyway) and capped at eight within a 12 s
+budget. The result is kept in memory for the launch — no disk plist and no refresh timer, since
+the widget asks for this route once and the home row's cache machinery is not repeated here.
 The archive stays as the fallback: with no TMDB key or no network, `ShiftComingSoonDates` still moves
 the old calendar rather than answer with an empty row.
 

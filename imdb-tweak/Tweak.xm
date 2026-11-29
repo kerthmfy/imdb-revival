@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.37-comingsoon-live"
+#define kBuildTag @"4.38-comingsoon-trim"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -273,7 +273,6 @@ static NSData *FetchHTTPS(NSURL *url, NSTimeInterval timeout, NSInteger *statusO
 static NSString *APIKey(NSString *name);
 static NSString *TmdbString(id root, NSString *key);
 static NSArray *FetchLiveComingSoon(void);
-static NSArray *ComingSoonKnownGroups(NSInteger *ageOut);
 static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                           NSInteger *statusOut, NSString **routeOut, NSString **ctypeOut);
 static NSString *FirstWidgetTitleIn(id node);
@@ -1736,88 +1735,20 @@ static BOOL ShiftComingSoonDates(NSMutableDictionary *root) {
 // release_date and poster_path, and external_ids supplies the tconst a card
 // needs in order to open. The poster goes through the /images/tmdb/ relay the
 // cast headshots already use, so drawing it needs nothing new.
-static NSString *ComingSoonCachePath(void) {
-    const char *home = getenv("HOME");
-    if (!home) return nil;
-    return [NSString stringWithFormat:@"%s/Library/Caches/imdb-comingsoon.plist", home];
-}
-
-// Only the fetch queue touches these, so they need no lock.
+// Resolved once per launch and kept in memory. The widget asks for this route
+// once, so the only repeat to avoid is the app asking again in the same launch;
+// a disk copy and a refresh timer would be the home row's cache machinery for a
+// list that is not rendered on the home row anyway. nil means "nothing live"
+// and the archive group list stands in.
 static NSArray *gComingSoonGroups = nil;
-static NSTimeInterval gComingSoonFetched = 0;
-static int gComingSoonLoaded = 0;
-static BOOL gComingSoonRefreshQueued = NO;
+// A failed fetch is not retried within the same launch: the row would stall for
+// the budget again on every visit, and the next launch retries anyway.
+static BOOL gComingSoonTried = NO;
 
-static const NSInteger kComingSoonMaxAgeS = 12 * 3600;
 // One list request plus one id lookup per title, on a device where either can
 // take a second: eight posters fill the row without stalling the screen.
 static const NSInteger kComingSoonMaxEntries = 8;
 static const NSTimeInterval kComingSoonBudgetS = 12.0;
-
-static void ComingSoonCacheSet(NSArray *groups, NSTimeInterval fetched) {
-    if (groups != gComingSoonGroups) {
-        [gComingSoonGroups release];
-        gComingSoonGroups = [groups retain];
-    }
-    gComingSoonFetched = fetched;
-    gComingSoonLoaded = 1;
-}
-
-static NSArray *ComingSoonCacheRead(NSTimeInterval *fetchedOut) {
-    NSString *path = ComingSoonCachePath();
-    if (!path) return nil;
-    NSData *raw = [NSData dataWithContentsOfFile:path];
-    if (![raw length]) return nil;
-    id root = [NSPropertyListSerialization propertyListWithData:raw
-                                                       options:0
-                                                        format:NULL
-                                                         error:NULL];
-    if (![root isKindOfClass:[NSDictionary class]]) return nil;
-    id groups = [(NSDictionary *)root objectForKey:@"groups"];
-    if (![groups isKindOfClass:[NSArray class]] || ![groups count]) return nil;
-    id fetched = [(NSDictionary *)root objectForKey:@"fetched"];
-    if (fetchedOut) {
-        *fetchedOut = [fetched respondsToSelector:@selector(doubleValue)]
-                      ? [fetched doubleValue] : 0;
-    }
-    return groups;
-}
-
-// A failed write must never cost the row, so it is silent: the next launch
-// simply fetches again.
-static void ComingSoonCacheWrite(NSArray *groups, NSTimeInterval fetched) {
-    NSString *path = ComingSoonCachePath();
-    if (!path || ![groups count]) return;
-    NSDictionary *root = [NSDictionary dictionaryWithObjectsAndKeys:
-                          [NSNumber numberWithLongLong:(long long)fetched], @"fetched",
-                          groups, @"groups",
-                          nil];
-    NSData *data = [NSPropertyListSerialization dataFromPropertyList:root
-                                                             format:NSPropertyListBinaryFormat_v1_0
-                                                   errorDescription:NULL];
-    if (!data) return;
-    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
-                              withIntermediateDirectories:YES
-                                               attributes:nil
-                                                    error:NULL];
-    [data writeToFile:path atomically:YES];
-}
-
-// What the route should answer with right now: what this launch already
-// resolved, else the disk copy, else nothing (and the archive stands in).
-static NSArray *ComingSoonKnownGroups(NSInteger *ageOut) {
-    if (!gComingSoonLoaded) {
-        NSTimeInterval fetched = 0;
-        NSArray *disk = ComingSoonCacheRead(&fetched);
-        if (disk) ComingSoonCacheSet(disk, fetched);
-        else gComingSoonLoaded = 1;
-    }
-    if (ageOut) {
-        *ageOut = (gComingSoonFetched > 0)
-                  ? (NSInteger)(time(NULL) - (time_t)gComingSoonFetched) : -1;
-    }
-    return gComingSoonGroups;
-}
 
 // Published dates only: TMDB lists announced films with an empty release_date.
 static NSArray *FetchLiveComingSoon(void) {
@@ -2097,9 +2028,7 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                    forKey:@"exp"];
             // The list is live whenever TMDB could be reached; only the archive
             // needs its calendar moved, because a live list is already ahead.
-            NSInteger csAge = 0;
-            NSArray *csGroups = ComingSoonKnownGroups(&csAge);
-            if ([csGroups count]) InjectComingSoon(cd, csGroups);
+            if ([gComingSoonGroups count]) InjectComingSoon(cd, gComingSoonGroups);
             ShiftComingSoonDates(cd);
             NSData *cout = [NSJSONSerialization dataWithJSONObject:cd options:0 error:NULL];
             if (cout) {
@@ -3321,26 +3250,16 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
 // for a live list (they are the row that reads as broken), so the one fetch
 // happens before the answer instead of after it.
 - (void)runComingSoon:(NSURLRequest *)request {
-    NSInteger age = 0;
-    NSArray *known = ComingSoonKnownGroups(&age);
-    NSString *source = ([known count] ? @"cache" : @"fixture");
-
-    if (![known count]) {
+    if (!gComingSoonGroups && !gComingSoonTried) {
+        gComingSoonTried = YES;
         NSTimeInterval started = [NSDate timeIntervalSinceReferenceDate];
         NSArray *live = FetchLiveComingSoon();
-        NSInteger ms = (NSInteger)(([NSDate timeIntervalSinceReferenceDate] - started) * 1000.0);
-        if ([live count]) {
-            NSTimeInterval now = (NSTimeInterval)time(NULL);
-            ComingSoonCacheSet(live, now);
-            ComingSoonCacheWrite(live, now);
-            source = @"live";
-            age = 0;
-        }
+        if ([live count]) gComingSoonGroups = [live retain];
         ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
                    @"comingsoon_fetch", @"event",
                    [NSNumber numberWithUnsignedInteger:[live count]], @"groups",
-                   [NSNumber numberWithInteger:ms], @"ms",
-                   source, @"source",
+                   [NSNumber numberWithInteger:(NSInteger)(([NSDate timeIntervalSinceReferenceDate]
+                                                           - started) * 1000.0)], @"ms",
                    ProbeISO8601(), @"ts",
                    [NSNumber numberWithInt:(int)getpid()], @"pid",
                    nil]);
@@ -3353,56 +3272,18 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     if (!body) body = [NSData data];
     if (!ctype) ctype = @"application/json";
 
-    NSArray *served = ComingSoonKnownGroups(NULL);
     ProbeLogRequest(request, @"serve",
                     [NSDictionary dictionaryWithObjectsAndKeys:
                      (route ? route : @"comingsoon.json"), @"route",
                      [NSNumber numberWithInteger:status], @"served_status",
                      [NSNumber numberWithUnsignedInteger:[body length]], @"served_bytes",
-                     [NSNumber numberWithUnsignedInteger:[served count]], @"comingsoon_groups",
-                     source, @"comingsoon_source",
-                     [NSNumber numberWithInteger:age], @"comingsoon_age_s",
+                     [NSNumber numberWithUnsignedInteger:[gComingSoonGroups count]], @"comingsoon_groups",
+                     ([gComingSoonGroups count] ? @"live" : @"fixture"), @"comingsoon_source",
                      nil]);
 
     [self postResult:[[[IMDBProtocolResult alloc] initWithBody:body
                                                           ctype:ctype
                                                          status:status] autorelease]];
-
-    // Only now, with this answer already handed over, is the refresh queued.
-    if (!gComingSoonRefreshQueued && (age < 0 || age > kComingSoonMaxAgeS)) {
-        gComingSoonRefreshQueued = YES;
-        [self queueComingSoonRefresh];
-    }
-}
-
-// One refresh per launch, at the back of the fetch queue. Nothing waits on it.
-- (void)queueComingSoonRefresh {
-    IMDBServeProtocol *me = [self retain];
-    dispatch_async(FetchQueue(), ^{
-        // iOS 6 does not give a dispatch block a pool of its own.
-        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-        [me runComingSoonRefresh];
-        [me release];
-        [pool release];
-    });
-}
-
-- (void)runComingSoonRefresh {
-    NSTimeInterval started = [NSDate timeIntervalSinceReferenceDate];
-    NSArray *live = FetchLiveComingSoon();
-    NSInteger ms = (NSInteger)(([NSDate timeIntervalSinceReferenceDate] - started) * 1000.0);
-    if ([live count]) {
-        NSTimeInterval now = (NSTimeInterval)time(NULL);
-        ComingSoonCacheSet(live, now);
-        ComingSoonCacheWrite(live, now);
-    }
-    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
-               @"comingsoon_refresh", @"event",
-               [NSNumber numberWithUnsignedInteger:[live count]], @"groups",
-               [NSNumber numberWithInteger:ms], @"ms",
-               ProbeISO8601(), @"ts",
-               [NSNumber numberWithInt:(int)getpid()], @"pid",
-               nil]);
 }
 
 // Worker thread: try the live host, log which side answered, deliver either way.
