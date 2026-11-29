@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.36-comingsoon"
+#define kBuildTag @"4.37-comingsoon-live"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -268,6 +268,12 @@ static NSString *LoadTLSFix(void) {
 static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSString **errOut);
 static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut);
 static NSString *TitleInfoSource(void);
+static NSData *FetchHTTPS(NSURL *url, NSTimeInterval timeout, NSInteger *statusOut,
+                          NSString **ctypeOut, NSString **errOut);
+static NSString *APIKey(NSString *name);
+static NSString *TmdbString(id root, NSString *key);
+static NSArray *FetchLiveComingSoon(void);
+static NSArray *ComingSoonKnownGroups(NSInteger *ageOut);
 static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                           NSInteger *statusOut, NSString **routeOut, NSString **ctypeOut);
 static NSString *FirstWidgetTitleIn(id node);
@@ -1720,6 +1726,195 @@ static BOOL ShiftComingSoonDates(NSMutableDictionary *root) {
     return moved > 0;
 }
 
+#pragma mark - coming soon: films that are not out yet
+
+// The fixture is what IMDb served in 2010, so every title in it left cinemas
+// fifteen years ago. Moving the calendar forward (above) only fixes the dates
+// the widget compares against; the row then claims The Green Hornet is out next
+// week. TMDB's /movie/upcoming is the one source this device already reaches —
+// the same host and key that fill the Now in Theaters row — it carries
+// release_date and poster_path, and external_ids supplies the tconst a card
+// needs in order to open. The poster goes through the /images/tmdb/ relay the
+// cast headshots already use, so drawing it needs nothing new.
+static NSString *ComingSoonCachePath(void) {
+    const char *home = getenv("HOME");
+    if (!home) return nil;
+    return [NSString stringWithFormat:@"%s/Library/Caches/imdb-comingsoon.plist", home];
+}
+
+// Only the fetch queue touches these, so they need no lock.
+static NSArray *gComingSoonGroups = nil;
+static NSTimeInterval gComingSoonFetched = 0;
+static int gComingSoonLoaded = 0;
+static BOOL gComingSoonRefreshQueued = NO;
+
+static const NSInteger kComingSoonMaxAgeS = 12 * 3600;
+// One list request plus one id lookup per title, on a device where either can
+// take a second: eight posters fill the row without stalling the screen.
+static const NSInteger kComingSoonMaxEntries = 8;
+static const NSTimeInterval kComingSoonBudgetS = 12.0;
+
+static void ComingSoonCacheSet(NSArray *groups, NSTimeInterval fetched) {
+    if (groups != gComingSoonGroups) {
+        [gComingSoonGroups release];
+        gComingSoonGroups = [groups retain];
+    }
+    gComingSoonFetched = fetched;
+    gComingSoonLoaded = 1;
+}
+
+static NSArray *ComingSoonCacheRead(NSTimeInterval *fetchedOut) {
+    NSString *path = ComingSoonCachePath();
+    if (!path) return nil;
+    NSData *raw = [NSData dataWithContentsOfFile:path];
+    if (![raw length]) return nil;
+    id root = [NSPropertyListSerialization propertyListWithData:raw
+                                                       options:0
+                                                        format:NULL
+                                                         error:NULL];
+    if (![root isKindOfClass:[NSDictionary class]]) return nil;
+    id groups = [(NSDictionary *)root objectForKey:@"groups"];
+    if (![groups isKindOfClass:[NSArray class]] || ![groups count]) return nil;
+    id fetched = [(NSDictionary *)root objectForKey:@"fetched"];
+    if (fetchedOut) {
+        *fetchedOut = [fetched respondsToSelector:@selector(doubleValue)]
+                      ? [fetched doubleValue] : 0;
+    }
+    return groups;
+}
+
+// A failed write must never cost the row, so it is silent: the next launch
+// simply fetches again.
+static void ComingSoonCacheWrite(NSArray *groups, NSTimeInterval fetched) {
+    NSString *path = ComingSoonCachePath();
+    if (!path || ![groups count]) return;
+    NSDictionary *root = [NSDictionary dictionaryWithObjectsAndKeys:
+                          [NSNumber numberWithLongLong:(long long)fetched], @"fetched",
+                          groups, @"groups",
+                          nil];
+    NSData *data = [NSPropertyListSerialization dataFromPropertyList:root
+                                                             format:NSPropertyListBinaryFormat_v1_0
+                                                   errorDescription:NULL];
+    if (!data) return;
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:NULL];
+    [data writeToFile:path atomically:YES];
+}
+
+// What the route should answer with right now: what this launch already
+// resolved, else the disk copy, else nothing (and the archive stands in).
+static NSArray *ComingSoonKnownGroups(NSInteger *ageOut) {
+    if (!gComingSoonLoaded) {
+        NSTimeInterval fetched = 0;
+        NSArray *disk = ComingSoonCacheRead(&fetched);
+        if (disk) ComingSoonCacheSet(disk, fetched);
+        else gComingSoonLoaded = 1;
+    }
+    if (ageOut) {
+        *ageOut = (gComingSoonFetched > 0)
+                  ? (NSInteger)(time(NULL) - (time_t)gComingSoonFetched) : -1;
+    }
+    return gComingSoonGroups;
+}
+
+// Published dates only: TMDB lists announced films with an empty release_date.
+static NSArray *FetchLiveComingSoon(void) {
+    NSString *key = APIKey(@"TMDBAPIKey");
+    if (![key length]) return nil;
+
+    NSString *listURL = [NSString stringWithFormat:
+        @"https://api.themoviedb.org/3/movie/upcoming?api_key=%@&region=US", key];
+    NSData *body = FetchHTTPS([NSURL URLWithString:listURL], 8.0, NULL, NULL, NULL);
+    if (!body) return nil;
+    id root = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+    id results = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"results"] : nil;
+    if (![results isKindOfClass:[NSArray class]] || ![results count]) return nil;
+
+    NSDateFormatter *fmt = YmdFormatter();
+    NSString *today = [fmt stringFromDate:[NSDate date]];
+    NSTimeInterval deadline = [NSDate timeIntervalSinceReferenceDate] + kComingSoonBudgetS;
+    NSMutableDictionary *byDate = [NSMutableDictionary dictionary];
+    NSInteger made = 0;
+
+    for (id r in results) {
+        if (made >= kComingSoonMaxEntries) break;
+        if ([NSDate timeIntervalSinceReferenceDate] > deadline) break;
+        if (![r isKindOfClass:[NSDictionary class]]) continue;
+
+        NSString *released = TmdbString(r, @"release_date");
+        if ([released length] < 10) continue;
+        NSString *date = [released substringToIndex:10];
+        // The widget drops a group that is not later than today, and a film
+        // already in cinemas is not coming soon either.
+        if ([date compare:today] != NSOrderedDescending) continue;
+
+        id movieId = [r objectForKey:@"id"];
+        if (![movieId respondsToSelector:@selector(stringValue)]) continue;
+        NSString *idsURL = [NSString stringWithFormat:
+            @"https://api.themoviedb.org/3/movie/%@/external_ids?api_key=%@",
+            [movieId stringValue], key];
+        NSData *idsBody = FetchHTTPS([NSURL URLWithString:idsURL], 6.0, NULL, NULL, NULL);
+        if (!idsBody) continue;
+        id ids = [NSJSONSerialization JSONObjectWithData:idsBody options:0 error:NULL];
+        NSString *tconst = TmdbString(ids, @"imdb_id");
+        // A card without an id opens a blank page, so it is left out.
+        if (![tconst hasPrefix:@"tt"]) continue;
+        NSString *title = TmdbString(r, @"title");
+        if (![title length]) continue;
+
+        NSMutableDictionary *e = [NSMutableDictionary dictionary];
+        [e setObject:tconst forKey:@"tconst"];
+        [e setObject:@"feature" forKey:@"type"];
+        [e setObject:title forKey:@"title"];
+        // The year is the release year, so a card can no longer contradict the
+        // date above it the way the archive's 2010 titles did.
+        [e setObject:[date substringToIndex:4] forKey:@"year"];
+        NSString *poster = TmdbString(r, @"poster_path");
+        if ([poster hasPrefix:@"/"]) poster = [poster substringFromIndex:1];
+        if ([poster length]) {
+            [e setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                          [@"http://ia.media-imdb.com/images/tmdb/"
+                           stringByAppendingString:poster], @"url",
+                          [NSNumber numberWithInt:336], @"width",
+                          [NSNumber numberWithInt:500], @"height", nil]
+                  forKey:@"image"];
+        }
+        NSMutableArray *bucket = [byDate objectForKey:date];
+        if (!bucket) {
+            bucket = [NSMutableArray array];
+            [byDate setObject:bucket forKey:date];
+        }
+        [bucket addObject:e];
+        made++;
+    }
+    if (![byDate count]) return nil;
+
+    NSMutableArray *groups = [NSMutableArray array];
+    for (NSString *date in [[byDate allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        [groups addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                           [NSString stringWithFormat:@"Release date: %@", date], @"label",
+                           date, @"token",
+                           [byDate objectForKey:date], @"list",
+                           nil]];
+    }
+    return groups;
+}
+
+// Replaces the archive's 51 release-date groups with the live ones, keeping the
+// envelope the app already parses: -[IMComingSoonReleaseDate date] reads `token`
+// through the ymd formatter and -titles wraps `list`.
+static BOOL InjectComingSoon(NSMutableDictionary *root, NSArray *groups) {
+    if (![groups count] || ![root isKindOfClass:[NSMutableDictionary class]]) return NO;
+    id data = [root objectForKey:@"data"];
+    if (![data isKindOfClass:[NSMutableDictionary class]]) return NO;
+    id wrap = [(NSMutableDictionary *)data objectForKey:@"list"];
+    if (![wrap isKindOfClass:[NSMutableDictionary class]]) return NO;
+    [(NSMutableDictionary *)wrap setObject:groups forKey:@"list"];
+    return YES;
+}
+
 static BOOL IsDashRoute(NSString *path) {
     return ([path rangeOfString:@"maindetails"].location != NSNotFound);
 }
@@ -1900,6 +2095,11 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
             NSMutableDictionary *cd = (NSMutableDictionary *)croot;
             [cd setObject:[NSNumber numberWithLongLong:(long long)time(NULL) + 3600]
                    forKey:@"exp"];
+            // The list is live whenever TMDB could be reached; only the archive
+            // needs its calendar moved, because a live list is already ahead.
+            NSInteger csAge = 0;
+            NSArray *csGroups = ComingSoonKnownGroups(&csAge);
+            if ([csGroups count]) InjectComingSoon(cd, csGroups);
             ShiftComingSoonDates(cd);
             NSData *cout = [NSJSONSerialization dataWithJSONObject:cd options:0 error:NULL];
             if (cout) {
@@ -2946,6 +3146,13 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         return;
     }
 
+    // Coming Soon is its own route and its list is live now, so it needs the
+    // network on a cold install just like the title routes do.
+    if (IsComingSoonRequest(request)) {
+        [self scheduleWork:@selector(runComingSoon:) withRequest:request];
+        return;
+    }
+
     // Title data: may need one live request before it can answer.
     if (IsTitleDataRoute(request)) {
         [self scheduleWork:@selector(runTitleRoute:) withRequest:request];
@@ -3103,6 +3310,95 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
                @"home_refresh", @"event",
                [NSNumber numberWithUnsignedInteger:[live count]], @"count",
+               [NSNumber numberWithInteger:ms], @"ms",
+               ProbeISO8601(), @"ts",
+               [NSNumber numberWithInt:(int)getpid()], @"pid",
+               nil]);
+}
+
+// Worker thread: answer from the resolved list, the way the home row does —
+// except on a cold install, where the archive's 2010 titles must not stand in
+// for a live list (they are the row that reads as broken), so the one fetch
+// happens before the answer instead of after it.
+- (void)runComingSoon:(NSURLRequest *)request {
+    NSInteger age = 0;
+    NSArray *known = ComingSoonKnownGroups(&age);
+    NSString *source = ([known count] ? @"cache" : @"fixture");
+
+    if (![known count]) {
+        NSTimeInterval started = [NSDate timeIntervalSinceReferenceDate];
+        NSArray *live = FetchLiveComingSoon();
+        NSInteger ms = (NSInteger)(([NSDate timeIntervalSinceReferenceDate] - started) * 1000.0);
+        if ([live count]) {
+            NSTimeInterval now = (NSTimeInterval)time(NULL);
+            ComingSoonCacheSet(live, now);
+            ComingSoonCacheWrite(live, now);
+            source = @"live";
+            age = 0;
+        }
+        ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+                   @"comingsoon_fetch", @"event",
+                   [NSNumber numberWithUnsignedInteger:[live count]], @"groups",
+                   [NSNumber numberWithInteger:ms], @"ms",
+                   source, @"source",
+                   ProbeISO8601(), @"ts",
+                   [NSNumber numberWithInt:(int)getpid()], @"pid",
+                   nil]);
+    }
+
+    NSInteger status = 200;
+    NSString *route = nil;
+    NSString *ctype = nil;
+    NSData *body = ServeRoute(request, nil, &status, &route, &ctype);
+    if (!body) body = [NSData data];
+    if (!ctype) ctype = @"application/json";
+
+    NSArray *served = ComingSoonKnownGroups(NULL);
+    ProbeLogRequest(request, @"serve",
+                    [NSDictionary dictionaryWithObjectsAndKeys:
+                     (route ? route : @"comingsoon.json"), @"route",
+                     [NSNumber numberWithInteger:status], @"served_status",
+                     [NSNumber numberWithUnsignedInteger:[body length]], @"served_bytes",
+                     [NSNumber numberWithUnsignedInteger:[served count]], @"comingsoon_groups",
+                     source, @"comingsoon_source",
+                     [NSNumber numberWithInteger:age], @"comingsoon_age_s",
+                     nil]);
+
+    [self postResult:[[[IMDBProtocolResult alloc] initWithBody:body
+                                                          ctype:ctype
+                                                         status:status] autorelease]];
+
+    // Only now, with this answer already handed over, is the refresh queued.
+    if (!gComingSoonRefreshQueued && (age < 0 || age > kComingSoonMaxAgeS)) {
+        gComingSoonRefreshQueued = YES;
+        [self queueComingSoonRefresh];
+    }
+}
+
+// One refresh per launch, at the back of the fetch queue. Nothing waits on it.
+- (void)queueComingSoonRefresh {
+    IMDBServeProtocol *me = [self retain];
+    dispatch_async(FetchQueue(), ^{
+        // iOS 6 does not give a dispatch block a pool of its own.
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        [me runComingSoonRefresh];
+        [me release];
+        [pool release];
+    });
+}
+
+- (void)runComingSoonRefresh {
+    NSTimeInterval started = [NSDate timeIntervalSinceReferenceDate];
+    NSArray *live = FetchLiveComingSoon();
+    NSInteger ms = (NSInteger)(([NSDate timeIntervalSinceReferenceDate] - started) * 1000.0);
+    if ([live count]) {
+        NSTimeInterval now = (NSTimeInterval)time(NULL);
+        ComingSoonCacheSet(live, now);
+        ComingSoonCacheWrite(live, now);
+    }
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+               @"comingsoon_refresh", @"event",
+               [NSNumber numberWithUnsignedInteger:[live count]], @"groups",
                [NSNumber numberWithInteger:ms], @"ms",
                ProbeISO8601(), @"ts",
                [NSNumber numberWithInt:(int)getpid()], @"pid",

@@ -453,6 +453,22 @@ kept only as a diagnostic for measuring what the device itself can handshake wit
 Both the Mac and the iPad are on DHCP here — re-check `ipconfig getifaddr en0` before wiring the
 device, since the shim host address has already moved once.
 
+### 4.37 — Coming Soon stops advertising 2011 releases
+
+The archived `/feature/comingsoon` payload is IMDb's 2010 list, and 4.36 only moved its calendar
+forward so the widget's "future only" filter would keep the groups. The row drew, but every card was
+a film that had been out for fifteen years — The Green Hornet presented as opening next week. The
+dates were right; the titles were not.
+
+The list is now TMDB's `/movie/upcoming`, the host and key the Now in Theaters row already uses: one
+request returns title, `release_date` and `poster_path` per film, `external_ids` adds the `tconst` a
+card needs in order to open, and the poster is served through the existing
+`ia.media-imdb.com/images/tmdb/` relay. Entries are grouped by release date and sorted, restricted to
+dates later than today (the widget drops the rest anyway), capped at eight within a 12 s budget, and
+cached for 12 h in `Library/Caches/imdb-comingsoon.plist` so later opens of the row are instant.
+The archive stays as the fallback: with no TMDB key or no network, `ShiftComingSoonDates` still moves
+the old calendar rather than answer with an empty row.
+
 ### 4.7 — cast, and the two caches that hid every fix
 
 Three separate faults were making a tapped film come up empty or abort:
