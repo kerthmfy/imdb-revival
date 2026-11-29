@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.41-titleplot"
+#define kBuildTag @"4.42-plotprobe"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -4237,6 +4237,70 @@ static void InstallDataWrapperAccessorHooks(void) {
     }
     ProbeEmit(d);
     %orig;
+}
+
+%end
+
+// The Overview section is drawn by IMTitlePagePlotSummaryWidget, whose text comes
+// from `plotToShowForData:`. That data object is an IMTitleMaindetails* model and
+// the widget reads `plotOutline` / `bestPlot` off it, so "nothing in the section"
+// is one of three things — a dict where a model was expected, a model whose
+// fields are empty, or a widget that never gets data or is hidden. Log all three
+// so the next build is aimed rather than guessed.
+%hook IMTitlePagePlotSummaryWidget
+
+- (void)setWidgetData:(id)data {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    [d setObject:@"plotwidget" forKey:@"event"];
+    [d setObject:@"setWidgetData" forKey:@"where"];
+    [d setObject:ProbeISO8601() forKey:@"ts"];
+    [d setObject:[NSNumber numberWithInt:(int)getpid()] forKey:@"pid"];
+    [d setObject:(data ? NSStringFromClass([data class]) : @"nil") forKey:@"data_class"];
+    if ([data respondsToSelector:@selector(plotOutline)]) {
+        id p = [data performSelector:@selector(plotOutline)];
+        if ([p isKindOfClass:[NSString class]]) {
+            [d setObject:[NSNumber numberWithUnsignedInteger:[p length]] forKey:@"plotOutline_len"];
+        } else {
+            [d setObject:(p ? NSStringFromClass([p class]) : @"nil") forKey:@"plotOutline_class"];
+        }
+    } else {
+        [d setObject:@"absent" forKey:@"plotOutline_class"];
+    }
+    if ([data respondsToSelector:@selector(bestPlot)]) {
+        id b = [data performSelector:@selector(bestPlot)];
+        if ([b isKindOfClass:[NSString class]]) {
+            [d setObject:[NSNumber numberWithUnsignedInteger:[b length]] forKey:@"bestPlot_len"];
+        } else {
+            [d setObject:(b ? NSStringFromClass([b class]) : @"nil") forKey:@"bestPlot_class"];
+        }
+    }
+    ProbeEmit(d);
+    %orig;
+}
+
+- (BOOL)shouldShowWidgetWithData:(id)data widgetArgs:(id)args {
+    BOOL r = %orig;
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+               @"plotwidget", @"event", @"shouldShow", @"where",
+               ProbeISO8601(), @"ts",
+               [NSNumber numberWithInt:(int)getpid()], @"pid",
+               [NSNumber numberWithBool:r], @"result", nil]);
+    return r;
+}
+
+- (id)plotToShowForData:(id)data widgetArgs:(id)args {
+    id v = %orig;
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                              @"plotwidget", @"event", @"plotToShow", @"where",
+                              ProbeISO8601(), @"ts",
+                              [NSNumber numberWithInt:(int)getpid()], @"pid", nil];
+    if ([v isKindOfClass:[NSString class]]) {
+        [d setObject:[NSNumber numberWithUnsignedInteger:[v length]] forKey:@"value_len"];
+    } else {
+        [d setObject:(v ? NSStringFromClass([v class]) : @"nil") forKey:@"value_class"];
+    }
+    ProbeEmit(d);
+    return v;
 }
 
 %end
