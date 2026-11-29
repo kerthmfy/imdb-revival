@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.47-zuluposter"
+#define kBuildTag @"4.48-titlephotos"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -268,6 +268,11 @@ static NSString *LoadTLSFix(void) {
 static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSString **errOut);
 static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut);
 static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut, NSMutableDictionary **metaOut);
+// What `tmdbMeta` in a title cache entry records: which shape of TMDB answer the
+// entry holds. 1 = overview + backdrop (4.41), 2 = adds `stills` (4.48). An entry
+// below the current value is refetched once.
+#define kTmdbMetaVersion 2
+#define kTmdbStillsMax 12
 static NSString *TitleInfoSource(void);
 static NSData *FetchHTTPS(NSURL *url, NSTimeInterval timeout, NSInteger *statusOut,
                           NSString **ctypeOut, NSString **errOut);
@@ -946,7 +951,7 @@ static NSDictionary *CachedTitleInfo(NSString *tconst) {
         // blank Overview and a poster in the banner for 30 days. Same lesson as
         // the home cache in 4.40: a cache fresher than the code that fills it is
         // stale.
-        BOOL oldShape = ([raw objectForKey:@"tmdbMeta"] == nil);
+        BOOL oldShape = ([[raw objectForKey:@"tmdbMeta"] intValue] < kTmdbMetaVersion);
         if (oldShape ||
             ([stamp respondsToSelector:@selector(longLongValue)] &&
              (long long)time(NULL) - [stamp longLongValue] > kTitleInfoTTL)) {
@@ -1187,6 +1192,22 @@ static NSNumber *ZuluNumber(id v) {
     return d > 0 ? [NSNumber numberWithDouble:d] : nil;
 }
 
+// TMDB stills as photo entries. `id` is left out: IMImageDetail's `link` splits
+// it on "/" (count-checked), and there is no real IMDb media id to give.
+static NSArray *TitlePhotoImagesFromInfo(NSDictionary *info) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSArray *stills = [info objectForKey:@"stills"];
+    if (![stills isKindOfClass:[NSArray class]]) return out;
+    for (id s in stills) {
+        if (![s isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *img = TmdbImage([s objectForKey:@"file"],
+                                      [[s objectForKey:@"width"] integerValue],
+                                      [[s objectForKey:@"height"] integerValue]);
+        if (img) [out addObject:img];
+    }
+    return out;
+}
+
 static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *info) {
     if (!body || !info) return;
     NSMutableDictionary *base = [NSMutableDictionary dictionary];
@@ -1219,6 +1240,15 @@ static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *in
     } else {
         [body removeObjectForKey:@"plot"];
     }
+
+    // Photos row (IMTitlePagePhotosWidget): `photos.images` is an array of
+    // IMImageDetail, whose `image` is the element itself read as IMImageMetadata
+    // (`url`, `width`, `height`). The widget's gate is `[data photos] count`.
+    NSArray *stills = TitlePhotoImagesFromInfo(info);
+    [body setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                     stills, @"images",
+                     [NSNumber numberWithUnsignedInteger:[stills count]], @"totalImageCount", nil]
+             forKey:@"photos"];
 }
 
 // The same values in the shape the config layout reads: one block per widget
@@ -2623,6 +2653,37 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
     id movieId = [picked objectForKey:@"id"];
     if (![movieId respondsToSelector:@selector(stringValue)]) return nil;
 
+    // The title page's Photos row: TMDB's wide stills for the same id. Kept as
+    // file names plus size, like `backdrop`, and served through the
+    // /images/tmdb/ relay. A failure here costs the row, never the cast.
+    if (metaOut && *metaOut) {
+        NSString *imagesURL = [NSString stringWithFormat:
+                               @"https://api.themoviedb.org/3/%@/%@/images?include_image_language=null,en&api_key=%@",
+                               kind, [movieId stringValue], key];
+        NSData *ibody = FetchHTTPS([NSURL URLWithString:imagesURL], 8.0, NULL, NULL, NULL);
+        id iroot = ibody ? [NSJSONSerialization JSONObjectWithData:ibody options:0 error:NULL] : nil;
+        id backdrops = [iroot isKindOfClass:[NSDictionary class]] ? [iroot objectForKey:@"backdrops"] : nil;
+        NSMutableArray *stills = [NSMutableArray array];
+        if ([backdrops isKindOfClass:[NSArray class]]) {
+            for (id b in backdrops) {
+                if ([stills count] >= kTmdbStillsMax) break;
+                if (![b isKindOfClass:[NSDictionary class]]) continue;
+                NSString *file = TmdbString(b, @"file_path");
+                if ([file hasPrefix:@"/"]) file = [file substringFromIndex:1];
+                if (![file length]) continue;
+                id w = [b objectForKey:@"width"];
+                id h = [b objectForKey:@"height"];
+                [stills addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                                   file, @"file",
+                                   ([w isKindOfClass:[NSNumber class]] ? w : [NSNumber numberWithInt:1280]), @"width",
+                                   ([h isKindOfClass:[NSNumber class]] ? h : [NSNumber numberWithInt:720]), @"height",
+                                   nil]];
+            }
+        }
+        // Written even when empty, so "no stills" is cached as an answer.
+        [*metaOut setObject:stills forKey:@"stills"];
+    }
+
     // /tv/<id>/credits carries the same cast shape as the movie route: name,
     // character, profile_path.
     NSString *credits = [NSString stringWithFormat:
@@ -3072,13 +3133,14 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
         // the synopsis and the page's banner cost nothing extra. `tmdbMeta`
         // records that the attempt was made: an entry without it was written
         // before these two fields existed and is treated as stale.
-        if (![info objectForKey:@"tmdbCast"] || ![info objectForKey:@"tmdbMeta"]) {
+        if (![info objectForKey:@"tmdbCast"] ||
+            [[info objectForKey:@"tmdbMeta"] intValue] < kTmdbMetaVersion) {
             NSString *tmdbErr = nil;
             NSMutableDictionary *tmdbMeta = nil;
             NSArray *tmdbCast = FetchTmdbCastMeta(tconst, &tmdbErr, &tmdbMeta);
             if ([tmdbCast count]) [info setObject:tmdbCast forKey:@"tmdbCast"];
             if ([tmdbMeta count]) [info addEntriesFromDictionary:tmdbMeta];
-            if (tmdbCast || tmdbMeta) [info setObject:[NSNumber numberWithInt:1] forKey:@"tmdbMeta"];
+            if (tmdbCast || tmdbMeta) [info setObject:[NSNumber numberWithInt:kTmdbMetaVersion] forKey:@"tmdbMeta"];
         }
 
         NSString *omdbErr = nil;
@@ -3634,7 +3696,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     NSString *routeName = RouteNameForRequest(request);
     if (info && [routeName isEqualToString:@"fullcredits.json"] &&
         (![[info objectForKey:@"tmdbCast"] isKindOfClass:[NSArray class]] ||
-         ![info objectForKey:@"tmdbMeta"])) {
+         [[info objectForKey:@"tmdbMeta"] intValue] < kTmdbMetaVersion)) {
         NSString *tmdbErr = nil;
         NSMutableDictionary *tmdbMeta = nil;
         NSArray *tmdbCast = FetchTmdbCastMeta(tconst, &tmdbErr, &tmdbMeta);
@@ -3642,7 +3704,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
             NSMutableDictionary *merged = [[info mutableCopy] autorelease];
             if ([tmdbCast count]) [merged setObject:tmdbCast forKey:@"tmdbCast"];
             if ([tmdbMeta count]) [merged addEntriesFromDictionary:tmdbMeta];
-            [merged setObject:[NSNumber numberWithInt:1] forKey:@"tmdbMeta"];
+            [merged setObject:[NSNumber numberWithInt:kTmdbMetaVersion] forKey:@"tmdbMeta"];
             info = merged;
             [gTitleInfoLock lock];
             [gTitleInfo setObject:merged forKey:tconst];
