@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.51-titledetails"
+#define kBuildTag @"4.52-viewers"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -289,6 +289,7 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                           NSInteger *statusOut, NSString **routeOut, NSString **ctypeOut);
 static NSString *FirstWidgetTitleIn(id node);
 static BOOL IsNameAppRequest(NSURLRequest *request);
+static NSString *ExtraRouteName(NSURLRequest *request);
 static BOOL IsNameAuxRequest(NSURLRequest *request);
 
 @interface IMDBLiveTest : NSObject
@@ -2153,6 +2154,7 @@ static NSString *RouteNameForRequest(NSURLRequest *request) {
     // Built from TMDB, no fixture file: answered by -runNameRoute:.
     if (IsNameAppRequest(request)) return @"name-maindetails";
     if (IsNameAuxRequest(request)) return @"name-auxiliary";
+    if (ExtraRouteName(request)) return ExtraRouteName(request);
 
     return nil;
 }
@@ -2279,6 +2281,27 @@ static void StripOrientationGate(id node) {
     StripOrientationGate([node objectForKey:@"items"]);
 }
 
+static BOOL InsertKnownForRow(id node) {
+    if (![node isKindOfClass:[NSMutableArray class]]) {
+        if ([node isKindOfClass:[NSDictionary class]]) return InsertKnownForRow([node objectForKey:@"items"]);
+        return NO;
+    }
+    NSMutableArray *items = (NSMutableArray *)node;
+    for (NSUInteger i = 0; i < [items count]; i++) {
+        id it = [items objectAtIndex:i];
+        if ([it isKindOfClass:[NSDictionary class]] && [[it objectForKey:@"name"] isEqual:@"phtos"]) {
+            NSDictionary *kf = [NSDictionary dictionaryWithObjectsAndKeys:
+                                @"widget", @"type", @"IMNamePageKnownForWidget", @"class", @"knwn", @"name",
+                                [NSNumber numberWithInt:240], @"heightMin",
+                                [NSNumber numberWithInt:240], @"heightMax", nil];
+            [items insertObject:kf atIndex:i + 1];
+            return YES;
+        }
+        if (InsertKnownForRow(it)) return YES;
+    }
+    return NO;
+}
+
 // Parts of the served layout that can never work again, found by name rather
 // than position (the device may serve the comingsoon variant of the file):
 //  - "More to Explore" (View on IMDb, Amazon shopping app) on title and name
@@ -2300,6 +2323,9 @@ static void PruneDeadLayout(id data) {
         }];
         [(NSMutableArray *)sections removeObjectsAtIndexes:drop];
         StripOrientationGate(sections);
+        // The app ships IMNamePageKnownForWidget (a poster row of `knownFor`)
+        // but the archived name layout never places it. Put it after Photos.
+        if ([page isEqualToString:@"name_page"]) InsertKnownForRow(sections);
     }
     id sidebar = [data objectForKey:@"side_bar"];
     if ([sidebar isKindOfClass:[NSArray class]]) {
@@ -3701,6 +3727,167 @@ static NSData *NameAuxBody(NSString *nconst, NSDictionary *person) {
     return [NSJSONSerialization dataWithJSONObject:b options:0 error:NULL];
 }
 
+// --- photo viewer, plot page, genre chart ------------------------------------
+// Three screens the app opens from a title or name page, each its own request:
+//  - image-list-v1.jstl?constId=/title/<tt>/ or /name/<nm>/ (IMPhotosResponse,
+//    a zulu body read whole: images, totalImageCount, offset, limit). The photo
+//    viewer pages through it and closes when it fails, which is why tapping a
+//    photo or a poster showed nothing.
+//  - api.imdbws.com/title/<tt>/plot (IMTitlePlotResponse: resource.outline,
+//    resource.summaries[] of {text, author}): the Storyline page.
+//  - app.imdb.com/moviegenre?genre=<key> (IMTitleListAppResponse:
+//    data.list.label, data.list.list[] of IMAppTitle): tapping a genre.
+static NSString *ExtraRouteName(NSURLRequest *request) {
+    NSString *host = [request.URL.host lowercaseString];
+    NSString *path = request.URL.path ? request.URL.path : @"";
+    if ([host isEqualToString:@"api.imdbws.com"] &&
+        [path rangeOfString:@"image-list-v1.jstl"].location != NSNotFound) return @"image-list";
+    if ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/title/"] &&
+        [path hasSuffix:@"/plot"]) return @"title-plot";
+    if ([host isEqualToString:@"app.imdb.com"] && [path isEqualToString:@"/moviegenre"]) return @"moviegenre";
+    return nil;
+}
+
+static NSString *QueryValue(NSURLRequest *request, NSString *name) {
+    NSString *prefix = [name stringByAppendingString:@"="];
+    for (NSString *pair in [request.URL.query componentsSeparatedByString:@"&"]) {
+        if ([pair hasPrefix:prefix]) {
+            NSString *v = [pair substringFromIndex:[prefix length]];
+            NSString *d = [v stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+            return d ? d : v;
+        }
+    }
+    return nil;
+}
+
+static NSData *ImageListBody(NSURLRequest *request, NSString **errOut) {
+    NSString *constId = QueryValue(request, @"constId");
+    NSArray *parts = [constId componentsSeparatedByString:@"/"];
+    NSString *ident = ([parts count] > 2) ? [parts objectAtIndex:2] : nil;
+    NSMutableArray *images = [NSMutableArray array];
+    if ([constId hasPrefix:@"/title/"] && ident) {
+        NSString *real = RealTconstFor(ident);
+        NSDictionary *info = real ? FetchTitleInfo(real, NULL, errOut) : nil;
+        if (info) {
+            [images addObjectsFromArray:TitlePhotoImagesFromInfo(info)];
+            NSDictionary *poster = PosterImageFromInfo(info);
+            if (poster) [images addObject:poster];
+        }
+    } else if ([constId hasPrefix:@"/name/"] && ident) {
+        NSString *pid = PersonIdForNconst(ident);
+        NSDictionary *person = pid ? FetchTmdbPerson(pid, errOut) : nil;
+        NSArray *photos = [person objectForKey:@"photos"];
+        if (photos) [images addObjectsFromArray:photos];
+    } else {
+        if (errOut) *errOut = @"image-list: no constId";
+        return nil;
+    }
+    NSInteger offset = [QueryValue(request, @"offset") integerValue];
+    NSInteger limit = [QueryValue(request, @"limit") integerValue];
+    if (offset < 0) offset = 0;
+    if (limit <= 0) limit = 240;
+    NSArray *page = [NSArray array];
+    if (offset < (NSInteger)[images count]) {
+        NSUInteger n = MIN((NSUInteger)limit, [images count] - (NSUInteger)offset);
+        page = [images subarrayWithRange:NSMakeRange((NSUInteger)offset, n)];
+    }
+    NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
+                          (constId ? constId : @""), @"id",
+                          page, @"images",
+                          [NSNumber numberWithUnsignedInteger:[images count]], @"totalImageCount",
+                          [NSNumber numberWithInteger:offset], @"offset",
+                          [NSNumber numberWithInteger:limit], @"limit",
+                          [NSDictionary dictionary], @"relatedTitles",
+                          [NSDictionary dictionary], @"relatedNames", nil];
+    return [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+}
+
+static NSData *TitlePlotBody(NSURLRequest *request, NSString **errOut) {
+    NSArray *parts = [request.URL.path componentsSeparatedByString:@"/"];
+    NSString *tconst = ([parts count] > 2) ? [parts objectAtIndex:2] : nil;
+    NSString *real = tconst ? RealTconstFor(tconst) : nil;
+    NSDictionary *info = real ? FetchTitleInfo(real, NULL, errOut) : nil;
+    if (!info) return nil;
+    NSString *outline = [info objectForKey:@"plot"];
+    NSString *overview = [info objectForKey:@"overview"];
+    if (![outline isKindOfClass:[NSString class]] || ![outline length]) outline = overview;
+    NSMutableArray *summaries = [NSMutableArray array];
+    if ([overview isKindOfClass:[NSString class]] && [overview length]) {
+        [summaries addObject:[NSDictionary dictionaryWithObjectsAndKeys:overview, @"text", @"TMDB", @"author", nil]];
+    } else if ([outline length]) {
+        [summaries addObject:[NSDictionary dictionaryWithObjectsAndKeys:outline, @"text", @"OMDb", @"author", nil]];
+    }
+    NSMutableDictionary *res = [NSMutableDictionary dictionary];
+    if ([outline length]) {
+        [res setObject:[NSDictionary dictionaryWithObjectsAndKeys:outline, @"text", @"OMDb", @"author", nil]
+                forKey:@"outline"];
+    }
+    [res setObject:summaries forKey:@"summaries"];
+    [res setObject:[NSString stringWithFormat:@"/title/%@/plot", tconst] forKey:@"id"];
+    return [NSJSONSerialization dataWithJSONObject:
+            [NSDictionary dictionaryWithObject:res forKey:@"resource"] options:0 error:NULL];
+}
+
+// The app's genre keys -> TMDB movie genre ids. Biography, sport and film noir
+// have no TMDB genre and stay unanswered.
+static NSString *TmdbGenreId(NSString *key) {
+    NSDictionary *m = [NSDictionary dictionaryWithObjectsAndKeys:
+                       @"28", @"action", @"12", @"adventure", @"16", @"animation", @"35", @"comedy",
+                       @"80", @"crime", @"99", @"documentary", @"18", @"drama", @"10751", @"family",
+                       @"14", @"fantasy", @"36", @"history", @"27", @"horror", @"10402", @"music",
+                       @"10402", @"musical", @"9648", @"mystery", @"10749", @"romance", @"878", @"sci_fi",
+                       @"53", @"thriller", @"10752", @"war", @"37", @"western", nil];
+    return [m objectForKey:[[key lowercaseString] stringByReplacingOccurrencesOfString:@"-" withString:@"_"]];
+}
+
+static NSData *MovieGenreBody(NSURLRequest *request, NSString **errOut) {
+    NSString *key = QueryValue(request, @"genre");
+    NSString *gid = key ? TmdbGenreId(key) : nil;
+    if (!gid) {
+        if (errOut) *errOut = @"moviegenre: no TMDB genre";
+        return nil;
+    }
+    // "Top N in <genre>": well-known films by rating, not this week's popularity.
+    id root = TmdbGetJSON([NSString stringWithFormat:
+                           @"discover/movie?with_genres=%@&sort_by=vote_average.desc&vote_count.gte=3000", gid]);
+    id results = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"results"] : nil;
+    if (![results isKindOfClass:[NSArray class]]) {
+        if (errOut) *errOut = @"moviegenre: TMDB discover failed";
+        return nil;
+    }
+    NSMutableArray *list = [NSMutableArray array];
+    for (id r in (NSArray *)results) {
+        if (![r isKindOfClass:[NSDictionary class]]) continue;
+        NSString *tid = SyntheticTconst(@"movie", [r objectForKey:@"id"]);
+        NSString *title = TmdbString(r, @"title");
+        if (![tid length] || ![title length]) continue;
+        NSMutableDictionary *t = [NSMutableDictionary dictionary];
+        [t setObject:tid forKey:@"tconst"];
+        [t setObject:title forKey:@"title"];
+        [t setObject:TmdbYear(r) forKey:@"year"];
+        [t setObject:@"feature" forKey:@"type"];
+        NSString *poster = TmdbFile(r, @"poster_path");
+        if (poster) [t setObject:TmdbImage(poster, 500, 750) forKey:@"image"];
+        id va = [r objectForKey:@"vote_average"];
+        if ([va isKindOfClass:[NSNumber class]]) [t setObject:va forKey:@"rating"];
+        id vc = [r objectForKey:@"vote_count"];
+        if ([vc isKindOfClass:[NSNumber class]]) [t setObject:vc forKey:@"num_votes"];
+        [list addObject:t];
+    }
+    NSString *label = [[[key stringByReplacingOccurrencesOfString:@"_" withString:@"-"] capitalizedString]
+                       stringByReplacingOccurrencesOfString:@"Sci-Fi" withString:@"Sci-Fi"];
+    NSDictionary *data = [NSDictionary dictionaryWithObjectsAndKeys:
+                          [NSDictionary dictionaryWithObjectsAndKeys:label, @"label", list, @"list", nil], @"list",
+                          nil];
+    NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
+                          [NSNumber numberWithLongLong:(long long)time(NULL) + 3600], @"exp",
+                          data, @"data",
+                          [NSNumber numberWithUnsignedInteger:[list count]], @"total",
+                          [NSNumber numberWithInt:0], @"start",
+                          [NSNumber numberWithUnsignedInteger:[list count]], @"limit", nil];
+    return [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+}
+
 @interface IMDBProtocolResult : NSObject
 {
     NSData *body;
@@ -3767,6 +3954,7 @@ static NSArray *DeliveryModes(void) {
 - (void)runLiveSuggests:(NSURLRequest *)request;
 - (void)runTitleRoute:(NSURLRequest *)request;
 - (void)runNameRoute:(NSURLRequest *)request;
+- (void)runExtraRoute:(NSURLRequest *)request;
 - (void)runHomepage:(NSURLRequest *)request;
 - (void)queueHomeRefresh;
 - (void)runHomeRefresh;
@@ -3856,8 +4044,10 @@ static NSArray *DeliveryModes(void) {
                           [[request URL].path hasPrefix:@"/template/"];
     BOOL claimsImage = IsImageRequest(request);
     BOOL claimsConfig = IsAppConfigRequest(request) && !ConfigOff();
+    // api.imdbws.com/title/<tt>/plot is outside /template/, so it needs its own claim.
+    BOOL claimsExtra = (ExtraRouteName(request) != nil);
 
-    if (claimsApp || claimsSuggests || claimsTemplate || claimsImage || claimsConfig) {
+    if (claimsApp || claimsSuggests || claimsTemplate || claimsImage || claimsConfig || claimsExtra) {
         // Recorded at claim time as well as at serve time: a request that is
         // claimed and then cancelled by the app never reaches startLoading, and
         // its absence would read as "the app never asked for it".
@@ -3923,6 +4113,12 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     // network on a cold install just like the title routes do.
     if (IsComingSoonRequest(request)) {
         [self scheduleWork:@selector(runComingSoon:) withRequest:request];
+        return;
+    }
+
+    // Photo viewer, plot page and genre chart: need the title or TMDB data.
+    if (ExtraRouteName(request)) {
+        [self scheduleWork:@selector(runExtraRoute:) withRequest:request];
         return;
     }
 
@@ -4202,6 +4398,31 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
 // asked for, not the fixture's. One live suggestion request per new tconst; the
 // answer is cached, so the second route of the same page is free and a title
 // already seen in search costs no request at all.
+- (void)runExtraRoute:(NSURLRequest *)request {
+    NSString *route = ExtraRouteName(request);
+    NSString *err = nil;
+    NSData *body = nil;
+    @try {
+        if ([route isEqualToString:@"image-list"]) body = ImageListBody(request, &err);
+        else if ([route isEqualToString:@"title-plot"]) body = TitlePlotBody(request, &err);
+        else if ([route isEqualToString:@"moviegenre"]) body = MovieGenreBody(request, &err);
+    } @catch (NSException *e) {
+        LogException(@"extraServe", e);
+        body = nil;
+    }
+    NSInteger status = body ? 200 : 404;
+    if (!body) body = JSONErrorBody(err ? err : @"IMDb revival: no data");
+    NSMutableDictionary *extra = [NSMutableDictionary dictionary];
+    [extra setObject:(route ? route : @"(none)") forKey:@"route"];
+    [extra setObject:[NSNumber numberWithInteger:status] forKey:@"served_status"];
+    [extra setObject:[NSNumber numberWithUnsignedInteger:[body length]] forKey:@"served_bytes"];
+    if (err) [extra setObject:err forKey:@"error"];
+    ProbeLogRequest(request, @"serve", extra);
+    [self postResult:[[[IMDBProtocolResult alloc] initWithBody:body
+                                                          ctype:@"application/json"
+                                                         status:status] autorelease]];
+}
+
 - (void)runNameRoute:(NSURLRequest *)request {
     NSString *nconst = NconstForRequest(request);
     NSString *err = nil;
