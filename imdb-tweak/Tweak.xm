@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.48-titlephotos"
+#define kBuildTag @"4.49-herobanner"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -273,6 +273,7 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut, NSMutable
 // below the current value is refetched once.
 #define kTmdbMetaVersion 2
 #define kTmdbStillsMax 12
+#define kHeroImagesMax 5
 static NSString *TitleInfoSource(void);
 static NSData *FetchHTTPS(NSURL *url, NSTimeInterval timeout, NSInteger *statusOut,
                           NSString **ctypeOut, NSString **errOut);
@@ -1245,6 +1246,21 @@ static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *in
     // IMImageDetail, whose `image` is the element itself read as IMImageMetadata
     // (`url`, `width`, `height`). The widget's gate is `[data photos] count`.
     NSArray *stills = TitlePhotoImagesFromInfo(info);
+
+    // The banner: `heroImages` is an array of IMImageDetail read the same way
+    // (`{url, width, height}`). The main backdrop goes first, then a few stills.
+    // Without the titleHeroImages feature flag (app config) the widget ignores it.
+    NSMutableArray *hero = [NSMutableArray array];
+    NSString *backdrop = [info objectForKey:@"backdrop"];
+    NSDictionary *wide = [backdrop length] ? TmdbImage(backdrop, 1280, 720) : nil;
+    if (wide) [hero addObject:wide];
+    for (NSDictionary *st in stills) {
+        if ([hero count] >= kHeroImagesMax) break;
+        if (wide && [[st objectForKey:@"url"] isEqualToString:[wide objectForKey:@"url"]]) continue;
+        [hero addObject:st];
+    }
+    [body setObject:hero forKey:@"heroImages"];
+
     [body setObject:[NSDictionary dictionaryWithObjectsAndKeys:
                      stills, @"images",
                      [NSNumber numberWithUnsignedInteger:[stills count]], @"totalImageCount", nil]
@@ -2175,6 +2191,24 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
     // the variant with the cs widget is swapped in on the device later.
     if ([name isEqualToString:@"app-config-ipad.json"]) {
         *statusOut = 200;
+        // The title page's banner (IMConstPageHeroImageWidget) returns no photos
+        // unless `-[IMAppConfigManager featureEnabled:@"titleHeroImages"]`, which
+        // reads device_config.features.titleHeroImages.enabled. The archived
+        // config has no such entry, so the banner was always empty. Turn it on
+        // here; everything else in the file is served as it is.
+        id croot = [NSJSONSerialization JSONObjectWithData:raw
+                                                   options:NSJSONReadingMutableContainers
+                                                     error:NULL];
+        id dc = [croot isKindOfClass:[NSDictionary class]]
+                ? [[(NSDictionary *)croot objectForKey:@"data"] objectForKey:@"device_config"] : nil;
+        id features = [dc isKindOfClass:[NSMutableDictionary class]] ? [dc objectForKey:@"features"] : nil;
+        if ([features isKindOfClass:[NSMutableDictionary class]]) {
+            [(NSMutableDictionary *)features setObject:
+             [NSDictionary dictionaryWithObject:[NSNumber numberWithBool:YES] forKey:@"enabled"]
+                                                forKey:@"titleHeroImages"];
+            NSData *cout = [NSJSONSerialization dataWithJSONObject:croot options:0 error:NULL];
+            if (cout) return cout;
+        }
         return raw;
     }
 
