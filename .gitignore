@@ -43,3 +43,6 @@ logs/
 keys.plist
 **/keys.plist
 *.key
+
+# developer notes: kept locally, not published
+NOTES.md
