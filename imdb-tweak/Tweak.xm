@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.46-plotfallback"
+#define kBuildTag @"4.47-zuluposter"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -1168,6 +1168,59 @@ static void ApplyTitleInfoToTitleData(NSMutableDictionary *d, NSDictionary *info
     }
 }
 
+// The title page's zulu half (IMTitleMaindetailsZuluResponse) is parsed from the
+// title-auxiliary body, and its `responseData` is the WHOLE body (`rawData`), not
+// `resource`. Its getters read a newer schema than the 2012 `data` block:
+//   image   -> base.image {url,width,height}   (the poster widget's only gate)
+//   title   -> base.title      year -> base.year      runtime -> base.runningTimeInMinutes
+//   rating  -> ratings.rating  numberOfVotes -> ratings.ratingCount
+//   plotOutline -> plot.outline.text   plotSummary -> plot.summaries[0].text
+// `+[IMTitlePagePosterWidget shouldShowWidgetWithData:widgetArgs:]` is
+// `[data image] != nil`, and the aggregated model's `image` is `[[self zulu] image]`,
+// so without `base.image` at the top level the poster widget is never created.
+// `base.id` is left out: `identifier` splits it on "/" and indexes the parts.
+static NSNumber *ZuluNumber(id v) {
+    if ([v isKindOfClass:[NSNumber class]]) return v;
+    if (![v isKindOfClass:[NSString class]]) return nil;
+    NSString *s = [(NSString *)v stringByReplacingOccurrencesOfString:@"," withString:@""];
+    double d = [s doubleValue];
+    return d > 0 ? [NSNumber numberWithDouble:d] : nil;
+}
+
+static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *info) {
+    if (!body || !info) return;
+    NSMutableDictionary *base = [NSMutableDictionary dictionary];
+    NSString *title = [info objectForKey:@"title"];
+    if ([title isKindOfClass:[NSString class]] && [title length]) [base setObject:title forKey:@"title"];
+    NSNumber *year = ZuluNumber([info objectForKey:@"year"]);
+    if (year) [base setObject:year forKey:@"year"];
+    NSNumber *runtime = ZuluNumber([info objectForKey:@"runtime"]);
+    if (runtime) [base setObject:runtime forKey:@"runningTimeInMinutes"];
+    NSMutableDictionary *img = PosterImageFromInfo(info);
+    if (img) [base setObject:img forKey:@"image"];
+    [body setObject:base forKey:@"base"];
+
+    NSMutableDictionary *ratings = [NSMutableDictionary dictionary];
+    NSNumber *rating = ZuluNumber([info objectForKey:@"rating"]);
+    if (rating) [ratings setObject:rating forKey:@"rating"];
+    NSNumber *votes = ZuluNumber([info objectForKey:@"votes"]);
+    if (votes) [ratings setObject:votes forKey:@"ratingCount"];
+    [body setObject:ratings forKey:@"ratings"];
+
+    NSString *plot = [info objectForKey:@"plot"];
+    if (![plot isKindOfClass:[NSString class]] || ![plot length]) plot = [info objectForKey:@"overview"];
+    if ([plot isKindOfClass:[NSString class]] && [plot length]) {
+        NSDictionary *text = [NSDictionary dictionaryWithObject:plot forKey:@"text"];
+        [body setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                         text, @"outline",
+                         [NSArray arrayWithObject:text], @"summaries",
+                         [NSNumber numberWithInt:1], @"totalSummaries", nil]
+                 forKey:@"plot"];
+    } else {
+        [body removeObjectForKey:@"plot"];
+    }
+}
+
 // The same values in the shape the config layout reads: one block per widget
 // name. Widgets whose content the API cannot confirm stay empty on purpose.
 static NSMutableDictionary *TitleWidgetsFromInfo(NSDictionary *info) {
@@ -2163,6 +2216,8 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                     // Same reason as maindetails: responseData reads `resource`.
                     [hd setObject:jdata forKey:@"resource"];
                 }
+                // The zulu model reads the whole body, so its fields sit at the top.
+                ApplyTitleInfoToZuluBody(hd, titleInfo);
                 NSMutableDictionary *widgets = TitleWidgetsFromInfo(titleInfo);
                 [hd setObject:widgets forKey:@"widgets"];
                 if ([titleInfo objectForKey:@"title"]) {
@@ -4224,6 +4279,32 @@ static void InstallDataWrapperAccessorHooks(void) {
 // an empty/nil data object means the response never reached it, a populated one
 // means the widget is gated on something else.
 %hook IMTitlePagePosterWidget
+
+// The gate is `[self posterForConst:data] != nil`, and `posterForConst:` is
+// `[data image]`. When it says NO no instance exists and `setWidgetData:` below
+// never fires, so log the verdict here. Never forced: no image means no poster.
++ (BOOL)shouldShowWidgetWithData:(id)data widgetArgs:(id)args {
+    BOOL r = %orig;
+    id img = nil;
+    @try {
+        if ([data respondsToSelector:@selector(image)]) img = [data performSelector:@selector(image)];
+    } @catch (NSException *e) {
+        LogException(@"posterShouldShow", e);
+    }
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                              @"posterwidget", @"event", @"shouldShow", @"where",
+                              ProbeISO8601(), @"ts",
+                              [NSNumber numberWithInt:(int)getpid()], @"pid",
+                              (data ? NSStringFromClass([data class]) : @"nil"), @"data_class",
+                              [NSNumber numberWithBool:r], @"result",
+                              (img ? NSStringFromClass([img class]) : @"nil"), @"image_class", nil];
+    if ([img respondsToSelector:@selector(url)]) {
+        id u = [img performSelector:@selector(url)];
+        if ([u isKindOfClass:[NSString class]]) [d setObject:u forKey:@"image_url"];
+    }
+    ProbeEmit(d);
+    return r;
+}
 
 - (void)setWidgetData:(id)data {
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
