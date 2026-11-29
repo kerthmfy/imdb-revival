@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.53-viewerimages"
+#define kBuildTag @"4.54-filmography"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -3668,6 +3668,60 @@ static NSDictionary *FetchTmdbPerson(NSString *personId, NSString **errOut) {
     [out setObject:known forKey:@"knownFor"];
     [out setObject:banners forKey:@"banners"];
 
+    // Full filmography (IMZuluRole entries; the role dict is also read as the
+    // title): acting credits as actor/actress by TMDB gender, crew credits by
+    // job. Newest first; the app regroups by `category`.
+    id gender = [root objectForKey:@"gender"];
+    NSString *actingCat = ([gender respondsToSelector:@selector(intValue)] && [gender intValue] == 1)
+                          ? @"actress" : @"actor";
+    NSDictionary *jobCats = [NSDictionary dictionaryWithObjectsAndKeys:
+                             @"director", @"Director", @"writer", @"Writer", @"writer", @"Screenplay",
+                             @"writer", @"Story", @"writer", @"Novel", @"producer", @"Producer",
+                             @"producer", @"Executive Producer", nil];
+    NSMutableArray *film = [NSMutableArray array];
+    NSMutableSet *filmSeen = [NSMutableSet set];
+    for (id c in credits) {
+        if (![c isKindOfClass:[NSDictionary class]]) continue;
+        NSString *kind = TmdbString(c, @"media_type");
+        if (![kind isEqualToString:@"movie"] && ![kind isEqualToString:@"tv"]) continue;
+        NSString *job = TmdbString(c, @"job");
+        NSString *cat = job ? [jobCats objectForKey:job] : actingCat;
+        if (!cat) continue;
+        NSString *tconst = SyntheticTconst(kind, [c objectForKey:@"id"]);
+        NSString *key = [NSString stringWithFormat:@"%@|%@", cat, tconst];
+        if (![tconst length] || [filmSeen containsObject:key]) continue;
+        [filmSeen addObject:key];
+        NSString *title = TmdbString(c, @"title");
+        if (![title length]) title = TmdbString(c, @"name");
+        if (![title length]) continue;
+        NSMutableDictionary *r = [NSMutableDictionary dictionary];
+        [r setObject:cat forKey:@"category"];
+        [r setObject:[NSString stringWithFormat:@"/title/%@/", tconst] forKey:@"id"];
+        [r setObject:title forKey:@"title"];
+        [r setObject:([kind isEqualToString:@"tv"] ? @"tvSeries" : @"movie") forKey:@"titleType"];
+        NSString *year = TmdbYear(c);
+        if ([year length]) {
+            [r setObject:[NSNumber numberWithInteger:[year integerValue]] forKey:@"year"];
+            [r setObject:[NSNumber numberWithInteger:[year integerValue]] forKey:@"startYear"];
+        }
+        // An unreleased film is "pre production"; the app files those apart.
+        [r setObject:([year length] ? @"released" : @"pre production") forKey:@"status"];
+        NSString *poster = TmdbFile(c, @"poster_path");
+        if (poster) [r setObject:TmdbImage(poster, 500, 750) forKey:@"image"];
+        NSString *character = TmdbString(c, @"character");
+        if ([character length]) [r setObject:[NSArray arrayWithObject:character] forKey:@"characters"];
+        if (job) [r setObject:job forKey:@"job"];
+        id ep = [c objectForKey:@"episode_count"];
+        if ([ep isKindOfClass:[NSNumber class]]) [r setObject:ep forKey:@"episodeCount"];
+        [film addObject:r];
+    }
+    [film sortUsingComparator:^NSComparisonResult(id a, id b) {
+        NSInteger ya = [[a objectForKey:@"year"] integerValue], yb = [[b objectForKey:@"year"] integerValue];
+        return ya > yb ? NSOrderedAscending : (ya < yb ? NSOrderedDescending : NSOrderedSame);
+    }];
+    if ([film count] > 300) [film removeObjectsInRange:NSMakeRange(300, [film count] - 300)];
+    [out setObject:film forKey:@"filmography"];
+
     [gNameLock lock];
     [gPersonCache setObject:out forKey:personId];
     [gNameLock unlock];
@@ -3761,6 +3815,8 @@ static NSString *ExtraRouteName(NSURLRequest *request) {
     if ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/title/"] &&
         [path hasSuffix:@"/plot"]) return @"title-plot";
     if ([host isEqualToString:@"app.imdb.com"] && [path isEqualToString:@"/moviegenre"]) return @"moviegenre";
+    if ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/name/"] &&
+        [path hasSuffix:@"/filmography"]) return @"name-filmography";
     return nil;
 }
 
@@ -3816,6 +3872,25 @@ static NSData *ImageListBody(NSURLRequest *request, NSString **errOut) {
                           [NSDictionary dictionary], @"relatedTitles",
                           [NSDictionary dictionary], @"relatedNames", nil];
     return [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+}
+
+// All Filmography and the Known For "more" button: IMNameFilmographyResponse,
+// a zulu body whose `resource.filmography` the app groups by `category`.
+static NSData *NameFilmographyBody(NSURLRequest *request, NSString **errOut) {
+    NSString *nconst = nil;
+    for (NSString *part in [request.URL.path componentsSeparatedByString:@"/"]) {
+        if (IsNconst(part)) nconst = part;
+    }
+    NSString *pid = nconst ? PersonIdForNconst(nconst) : nil;
+    NSDictionary *person = pid ? FetchTmdbPerson(pid, errOut) : nil;
+    NSArray *film = [person objectForKey:@"filmography"];
+    if (!film) return nil;
+    NSDictionary *res = [NSDictionary dictionaryWithObjectsAndKeys:
+                         film, @"filmography",
+                         [NSString stringWithFormat:@"/name/%@/", nconst], @"id",
+                         [person objectForKey:@"name"], @"name", nil];
+    return [NSJSONSerialization dataWithJSONObject:
+            [NSDictionary dictionaryWithObject:res forKey:@"resource"] options:0 error:NULL];
 }
 
 static NSData *TitlePlotBody(NSURLRequest *request, NSString **errOut) {
@@ -4431,6 +4506,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         if ([route isEqualToString:@"image-list"]) body = ImageListBody(request, &err);
         else if ([route isEqualToString:@"title-plot"]) body = TitlePlotBody(request, &err);
         else if ([route isEqualToString:@"moviegenre"]) body = MovieGenreBody(request, &err);
+        else if ([route isEqualToString:@"name-filmography"]) body = NameFilmographyBody(request, &err);
     } @catch (NSException *e) {
         LogException(@"extraServe", e);
         body = nil;
