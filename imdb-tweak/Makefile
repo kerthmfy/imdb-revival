@@ -4,9 +4,9 @@ ARCHS = armv7
 THEOS ?= $(HOME)/theos
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = IMDBCapture
-IMDBCapture_FILES = Tweak.xm
-IMDBCapture_FRAMEWORKS = Foundation UIKit
+TWEAK_NAME = IMDbRevival
+IMDbRevival_FILES = Tweak.xm
+IMDbRevival_FRAMEWORKS = Foundation UIKit
 # -marm is REQUIRED, not an optimisation choice.
 #
 # With the modern Xcode toolchain, a plain armv7 dylib is compiled Thumb-2 but
@@ -16,7 +16,7 @@ IMDBCapture_FRAMEWORKS = Foundation UIKit
 # like "the tweak never loaded" / "Substrate is broken". Verified 2026-11-20:
 #   same source, -mthumb -> rc=132 (SIGILL), -marm -> rc=0 (ctor runs).
 # Never drop this flag.
-IMDBCapture_CFLAGS = -Wno-deprecated-declarations -marm
+IMDbRevival_CFLAGS = -Wno-deprecated-declarations -marm
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
@@ -25,8 +25,8 @@ include $(THEOS_MAKE_PATH)/tweak.mk
 # Theos' own signing step produced an unsigned dylib here (no LC_CODE_SIGNATURE),
 # and iOS 6 traps an unsigned injected dylib with SIGILL. Sign explicitly.
 after-all::
-	ldid -S $(THEOS_OBJ_DIR)/IMDBCapture.dylib
-	otool -l $(THEOS_OBJ_DIR)/IMDBCapture.dylib | grep -q LC_CODE_SIGNATURE
+	ldid -S $(THEOS_OBJ_DIR)/IMDbRevival.dylib
+	otool -l $(THEOS_OBJ_DIR)/IMDbRevival.dylib | grep -q LC_CODE_SIGNATURE
 
 after-install::
 	install.exec "killall -9 IMDb 2>/dev/null; (sbreload || killall -HUP SpringBoard) >/dev/null 2>&1; true"

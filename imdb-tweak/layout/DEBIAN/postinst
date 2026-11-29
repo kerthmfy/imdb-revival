@@ -1,0 +1,11 @@
+#!/bin/sh
+# Files from the hand-installed development build (IMDBCapture, and the watcher
+# that lived in /var/root). Removed by exact path only.
+rm -f /Library/MobileSubstrate/DynamicLibraries/IMDBCapture.dylib \
+      /Library/MobileSubstrate/DynamicLibraries/IMDBCapture.plist \
+      /Library/MobileSubstrate/DynamicLibraries/IMDBCapture.dylib.bak.claimlog \
+      /var/root/imdb-watch.sh
+# The watcher injects the tweak after each IMDb launch where Substrate cannot.
+launchctl unload /Library/LaunchDaemons/com.imdbrevival.watch.plist 2>/dev/null
+launchctl load /Library/LaunchDaemons/com.imdbrevival.watch.plist
+exit 0

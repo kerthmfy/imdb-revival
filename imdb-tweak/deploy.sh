@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy the IMDBCapture tweak to a jailbroken iOS 6 device over SSH.
+# Deploy the IMDbRevival tweak to a jailbroken iOS 6 device over SSH.
 #
 #   ./deploy.sh <device-ip>              # install (root/alpine)
 #   ./deploy.sh <device-ip> root pass
@@ -41,9 +41,9 @@ fi
 USER_="${2:-root}"
 PW="${3:-alpine}"
 DIR="$(cd "$(dirname "$0")" && pwd)"
-DYLIB="$DIR/.theos/obj/debug/armv7/IMDBCapture.dylib"
+DYLIB="$DIR/.theos/obj/debug/armv7/IMDbRevival.dylib"
 DEST="/Library/MobileSubstrate/DynamicLibraries"
-NAME="IMDBCapture"
+NAME="IMDbRevival"
 
 MIN_FREE_MB="${MIN_FREE_MB:-250}"
 MIN_BATTERY_PCT="${MIN_BATTERY_PCT:-20}"

@@ -1,0 +1,162 @@
+{
+ "@type": "homepage",
+ "@jstlMeta": {
+  "responseType": "homepage",
+  "requestId": "imdb-revival-local",
+  "serverTimeMs": 12,
+  "timestamp": 1795218857,
+  "subrequestTimes": {
+   "homepage": 12
+  }
+ },
+ "trailers": [],
+ "nativeAdArticles": [],
+ "showtimesWideReleases": {
+  "titlesInWideRelease": [
+   {
+    "id": "/title/tt1320253/",
+    "tconst": "tt1320253",
+    "title": "The Expendables",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BNTUwODQyNjM0NF5BMl5BanBnXkFtZTcwNDMwMTU1Mw@@._V1_.jpg",
+     "width": 1381,
+     "height": 2048
+    }
+   },
+   {
+    "id": "/title/tt1666186/",
+    "tconst": "tt1666186",
+    "title": "Vampires Suck",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BMTk2MDk0NDU4MF5BMl5BanBnXkFtZTcwNzAyODk2Mw@@._V1_.jpg",
+     "width": 1382,
+     "height": 2048
+    }
+   },
+   {
+    "id": "/title/tt0879870/",
+    "tconst": "tt0879870",
+    "title": "Eat Pray Love",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BMTY5NDkyNzkyM15BMl5BanBnXkFtZTcwNDQyNDk0Mw@@._V1_.jpg",
+     "width": 510,
+     "height": 755
+    }
+   },
+   {
+    "id": "/title/tt0979434/",
+    "tconst": "tt0979434",
+    "title": "Lottery Ticket",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BMTM0ODA2NjcxM15BMl5BanBnXkFtZTcwNTA3NTI0Mw@@._V1_.jpg",
+     "width": 1166,
+     "height": 1728
+    }
+   },
+   {
+    "id": "/title/tt1386588/",
+    "tconst": "tt1386588",
+    "title": "The Other Guys",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BMTc0NDQzNTA2Ml5BMl5BanBnXkFtZTcwNzI2OTQzMw@@._V1_.jpg",
+     "width": 510,
+     "height": 755
+    }
+   },
+   {
+    "id": "/title/tt0464154/",
+    "tconst": "tt0464154",
+    "title": "Piranha 3D",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BMTU3NDg2NTY4Nl5BMl5BanBnXkFtZTcwMTM0OTE3Mw@@._V1_.jpg",
+     "width": 1382,
+     "height": 2048
+    }
+   },
+   {
+    "id": "/title/tt1415283/",
+    "tconst": "tt1415283",
+    "title": "Nanny McPhee Returns",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BMTI5NDUxNDU4OF5BMl5BanBnXkFtZTcwNDk1NjM1Mw@@._V1_.jpg",
+     "width": 1013,
+     "height": 1500
+    }
+   },
+   {
+    "id": "/title/tt0889573/",
+    "tconst": "tt0889573",
+    "title": "The Switch",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BODQ5ODc0MjU1N15BMl5BanBnXkFtZTcwMTc3NzcyMw@@._V1_.jpg",
+     "width": 406,
+     "height": 600
+    }
+   },
+   {
+    "id": "/title/tt1375666/",
+    "tconst": "tt1375666",
+    "title": "Inception",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BMjAxMzY3NjcxNF5BMl5BanBnXkFtZTcwNTI5OTM0Mw@@._V1_.jpg",
+     "width": 700,
+     "height": 1037
+    }
+   },
+   {
+    "id": "/title/tt0446029/",
+    "tconst": "tt0446029",
+    "title": "Scott Pilgrim vs. the World",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BMTkwNTczNTMyOF5BMl5BanBnXkFtZTcwNzUxOTUyMw@@._V1_.jpg",
+     "width": 878,
+     "height": 1300
+    }
+   },
+   {
+    "id": "/title/tt1323594/",
+    "tconst": "tt1323594",
+    "title": "Despicable Me",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BMTY3NjY0MTQ0Nl5BMl5BanBnXkFtZTcwMzQ2MTc0Mw@@._V1_.jpg",
+     "width": 1013,
+     "height": 1500
+    }
+   },
+   {
+    "id": "/title/tt0427152/",
+    "tconst": "tt0427152",
+    "title": "Dinner for Schmucks",
+    "titleType": "movie",
+    "year": "2010",
+    "image": {
+     "url": "http://ia.media-imdb.com/images/M/MV5BOTk5MTYzNTIyMl5BMl5BanBnXkFtZTcwOTM3MTQ2Mw@@._V1_.jpg",
+     "width": 1383,
+     "height": 2048
+    }
+   }
+  ]
+ }
+}

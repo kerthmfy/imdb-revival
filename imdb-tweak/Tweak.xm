@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.58-chartstiles"
+#define kBuildTag @"1.0.0"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -39,6 +39,7 @@
 
 static void InstallDataWrapperAccessorHooks(void);
 static BOOL DiagnosticsEnabled(void);
+static BOOL LoggingEnabled(void);
 
 __attribute__((used)) static const char kBuild[] = "IMDB_SERVE_BUILD IMDB_NEEDS_ROUTES";
 
@@ -63,6 +64,9 @@ static void ProbeInit(void) {
 }
 
 static void ProbeEmit(NSDictionary *fields) {
+    // The probe log records every request and widget event and grows without
+    // limit, so it is off unless the Settings pane's "Logging" switch is on.
+    if (!LoggingEnabled()) return;
     ProbeInit();
     if (!fields) return;
 
@@ -2723,19 +2727,37 @@ static NSURL *SuggestionURLForQuery(NSString *query) {
 static NSString * const kKeysPath = @"/Library/IMDbRevival/keys.plist";
 static NSMutableDictionary *gKeys = nil;
 
-static NSString *APIKey(NSString *name) {
-    if (!gKeys) {
-        gKeys = [[NSMutableDictionary alloc] init];
-        NSData *raw = [NSData dataWithContentsOfFile:kKeysPath];
-        if ([raw length]) {
-            id root = [NSPropertyListSerialization propertyListWithData:raw
-                                                                 options:0
-                                                                  format:NULL
-                                                                   error:NULL];
-            if ([root isKindOfClass:[NSDictionary class]]) [gKeys addEntriesFromDictionary:root];
+// Settings, read once per launch. Two sources, the second winning for any
+// non-empty value: /Library/IMDbRevival/keys.plist (hand-written) and the
+// Settings pane's domain, com.imdbrevival.settings (PreferenceLoader writes
+// /var/mobile/Library/Preferences/com.imdbrevival.settings.plist). Keys:
+// OMDbAPIKey, TMDBAPIKey, Logging. Changing a value takes effect on the next
+// launch of IMDb.
+static NSDictionary *RevivalSettings(void) {
+    if (gKeys) return gKeys;
+    NSMutableDictionary *d = [[NSMutableDictionary alloc] init];
+    NSArray *paths = [NSArray arrayWithObjects:kKeysPath,
+                      @"/var/mobile/Library/Preferences/com.imdbrevival.settings.plist", nil];
+    for (NSString *path in paths) {
+        NSData *raw = [NSData dataWithContentsOfFile:path];
+        if (![raw length]) continue;
+        id root = [NSPropertyListSerialization propertyListWithData:raw options:0 format:NULL error:NULL];
+        if (![root isKindOfClass:[NSDictionary class]]) continue;
+        for (id k in (NSDictionary *)root) {
+            id v = [root objectForKey:k];
+            if ([v isKindOfClass:[NSString class]]) {
+                v = [(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (![v length]) continue;
+            }
+            [d setObject:v forKey:k];
         }
     }
-    id v = [gKeys objectForKey:name];
+    gKeys = d;
+    return gKeys;
+}
+
+static NSString *APIKey(NSString *name) {
+    id v = [RevivalSettings() objectForKey:name];
     if (![v isKindOfClass:[NSString class]] || ![v length]) {
         v = [[NSUserDefaults standardUserDefaults] stringForKey:name];
     }
@@ -5074,6 +5096,15 @@ static BOOL IsNoArgObjectMethod(Method m) {
 // they stay off unless /Library/IMDbRevival/accessorhooks exists. The name
 // predates it gating more than the accessors; it is the same marker.
 static NSString * const kAccessorHookMark = @"/Library/IMDbRevival/accessorhooks";
+
+static BOOL LoggingEnabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        id v = [RevivalSettings() objectForKey:@"Logging"];
+        enabled = ([v respondsToSelector:@selector(boolValue)] && [v boolValue]) ? 1 : 0;
+    }
+    return enabled == 1;
+}
 
 static BOOL DiagnosticsEnabled(void) {
     static int enabled = -1;

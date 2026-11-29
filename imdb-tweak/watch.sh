@@ -30,7 +30,7 @@ SRC_PLIST="$DIR/watch/com.imdbrevival.watch.plist"
 LABEL="com.imdbrevival.watch"
 DEV_SCRIPT="/var/root/imdb-watch.sh"
 DEV_PLIST="/Library/LaunchDaemons/${LABEL}.plist"
-DEV_DYLIB="/Library/MobileSubstrate/DynamicLibraries/IMDBCapture.dylib"
+DEV_DYLIB="/Library/MobileSubstrate/DynamicLibraries/IMDbRevival.dylib"
 DEV_LOG="/var/mobile/Library/Logs/imdbwatch.log"
 
 SSH_OPTS=(

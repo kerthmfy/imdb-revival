@@ -1,9 +1,9 @@
-Package: com.kerth.imdbcapture
-Name: IMDb Capture
-Version: 0.1.0
+Package: com.kerth.imdbrevival
+Name: IMDb Revival
+Version: 1.0.0
 Architecture: iphoneos-arm
-Description: Logs the IMDb app's network requests and responses on legacy iOS, so a backend shim can be written against the real schema.
+Description: Brings the IMDb 3.4.2 app back to life on iOS 6: home screen, title and actor pages, photos, filmography, genres and charts, answered from TMDB and OMDb. Needs your own free OMDb and TMDB API keys (Settings > IMDb Revival). Uses the TMDB API but is not endorsed or certified by TMDB.
 Maintainer: kerthfyadao
 Author: kerthfyadao
 Section: Tweaks
-Depends: mobilesubstrate
+Depends: mobilesubstrate, com.skyglow.tlsfix, preferenceloader

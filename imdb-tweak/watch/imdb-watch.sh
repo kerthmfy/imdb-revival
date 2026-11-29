@@ -13,7 +13,7 @@
 #
 # Reversible: see watch.sh --remove (unload the job, delete these two files).
 
-DYLIB=/Library/MobileSubstrate/DynamicLibraries/IMDBCapture.dylib
+DYLIB=/Library/MobileSubstrate/DynamicLibraries/IMDbRevival.dylib
 BUNDLE=com.imdb.imdb
 LOG=/var/mobile/Library/Logs/imdbwatch.log
 CYINJECT=/usr/bin/cynject
