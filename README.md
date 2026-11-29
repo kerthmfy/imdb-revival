@@ -453,6 +453,37 @@ kept only as a diagnostic for measuring what the device itself can handshake wit
 Both the Mac and the iPad are on DHCP here — re-check `ipconfig getifaddr en0` before wiring the
 device, since the shim host address has already moved once.
 
+### 4.40 — the hero was in the payload, and the cache kept it out
+
+The hero band stayed blank after 4.39 even though the code was right, and the log said why in two
+lines from one launch:
+
+```
+serve … route:homepage.json  hero_videos:0  home_source:"disk"  home_age_s:745
+comingsoon_fetch  groups:4   ->  comingsoon_source:"live"  served_bytes:2100
+```
+
+Coming Soon was live; the homepage was answering from the cache **written before hero support
+existed**. That plist on the device was 1,118 bytes and carried the wide-release list only — no
+`hero` key — and it was 745 s old, so it was fresh against `kHomeMaxAgeS` (12 h). The refresh that
+would have built the videos therefore never ran, and every answer kept `trailers: []`: the band was
+empty because nothing had ever put anything in it, not because the widget refused the data.
+
+Three changes make that impossible now:
+
+- a cached list **without a hero counts as stale**, so `runHomepage:` queues the refresh for exactly
+  this case instead of trusting the timestamp;
+- `HomeHeroForAnswer()` builds the videos on the spot when the cached ones are missing but the
+  upcoming films are already in memory from the Coming Soon route — no second request, and never a
+  network call on the home page's own path (a cold start still gets an empty band rather than a
+  wait);
+- `runHomeRefresh` writes the hero **before** the wide-release lookups. The hero costs one list
+  request plus its ids (~5 s measured), the box-office half costs about a dozen requests, and
+  holding the hero behind them meant it landed too late for the launch that fetched it.
+
+Build `4.40-hero2`, commit `095f547`. The owner confirms the posters draw at the top of the home
+screen and a tap opens the title page.
+
 ### 4.39 — the empty hero carousel gets the upcoming films
 
 Section 0 of the iPad home layout is `IMHeroCarouselWidget` (`vi`), and it was an empty band because
