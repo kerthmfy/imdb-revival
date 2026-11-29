@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.57-chartsmenu"
+#define kBuildTag @"4.58-chartstiles"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -5704,6 +5704,31 @@ static id PlotValueFromHalves(id object, NSString *selectorName) {
                (nr ? NSStringFromClass([nr class]) : @"nil"), @"next_responder",
                (v ? NSStringFromClass([v class]) : @"nil"), @"result", nil]);
     return v;
+}
+%end
+
+// All Charts is a fixed list of collage tiles set in -init. Two have no source
+// any more: Best Picture Winners (/feature/best_picture) and DVD Bestsellers
+// (Amazon). They are dropped, and Your History, which reads the app's own
+// local browse history and needs no sign-in, takes their place.
+%hook IMAllChartsViewController
+- (void)setChartContents:(NSArray *)contents {
+    if ([contents isKindOfClass:[NSArray class]]) {
+        NSSet *dead = [NSSet setWithObjects:@"IMCollageBestPicturesCollectionCell",
+                       @"IMCollageDVDBestsellersCollectionCell", nil];
+        NSMutableArray *kept = [NSMutableArray array];
+        BOOL hasHistory = NO;
+        for (id c in contents) {
+            if ([c isKindOfClass:[NSString class]] && [dead containsObject:c]) continue;
+            if ([c isEqual:@"IMCollageUserHistoryCollectionCell"]) hasHistory = YES;
+            [kept addObject:c];
+        }
+        if (!hasHistory && [kept count] != [contents count]) {
+            [kept addObject:@"IMCollageUserHistoryCollectionCell"];
+        }
+        contents = kept;
+    }
+    %orig(contents);
 }
 %end
 
