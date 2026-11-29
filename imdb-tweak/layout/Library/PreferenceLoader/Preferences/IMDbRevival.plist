@@ -6,6 +6,7 @@
 	<dict>
 		<key>cell</key><string>PSLinkCell</string>
 		<key>label</key><string>IMDb Revival</string>
+		<key>icon</key><string>IMDbRevival.png</string>
 	</dict>
 	<key>title</key><string>IMDb Revival</string>
 	<key>items</key>
