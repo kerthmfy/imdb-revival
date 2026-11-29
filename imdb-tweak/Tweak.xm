@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.56-charts"
+#define kBuildTag @"4.57-chartsmenu"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -2322,6 +2322,36 @@ static void PruneDeadLayout(id data) {
         // and an inserted IMNamePageKnownForWidget was a second copy (4.52-4.54).
     }
     id sidebar = [data objectForKey:@"side_bar"];
+    // The archived side bar has no way to the charts, though the app ships every
+    // chart screen. Add a Charts section ahead of "More"; each row names the
+    // screen's class, which is how the side bar opens anything.
+    if ([sidebar isKindOfClass:[NSMutableArray class]]) {
+        NSArray *rows = [NSArray arrayWithObjects:
+                         [NSArray arrayWithObjects:@"All Charts", @"ch_1_all", @"IMAllChartsViewController", nil],
+                         [NSArray arrayWithObjects:@"Top 250", @"ch_2_top", @"IMTop250ChartViewController", nil],
+                         [NSArray arrayWithObjects:@"Trending Movies", @"ch_3_mvm", @"IMMovieMeterViewController", nil],
+                         [NSArray arrayWithObjects:@"Trending Celebrities", @"ch_4_stm", @"IMStarMeterChartViewController", nil],
+                         [NSArray arrayWithObjects:@"Box Office", @"ch_5_box", @"IMBoxOfficeChartViewController", nil],
+                         [NSArray arrayWithObjects:@"Popular TV", @"ch_6_tv", @"IMPopularTVChartViewController", nil],
+                         nil];
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSArray *r in rows) {
+            [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                              [r objectAtIndex:0], @"titleKey", [r objectAtIndex:1], @"name",
+                              [r objectAtIndex:2], @"viewControllerClass", nil]];
+        }
+        NSDictionary *charts = [NSDictionary dictionaryWithObjectsAndKeys:
+                                @"Charts", @"sectionTitleKey", items, @"items", nil];
+        NSUInteger at = [(NSArray *)sidebar count];
+        for (NSUInteger i = 0; i < [(NSArray *)sidebar count]; i++) {
+            id sec = [(NSArray *)sidebar objectAtIndex:i];
+            if ([sec isKindOfClass:[NSDictionary class]] && [[sec objectForKey:@"sectionTitleKey"] isEqual:@"More"]) {
+                at = i;
+                break;
+            }
+        }
+        [(NSMutableArray *)sidebar insertObject:charts atIndex:at];
+    }
     if ([sidebar isKindOfClass:[NSArray class]]) {
         for (id sec in (NSArray *)sidebar) {
             id items = [sec isKindOfClass:[NSDictionary class]] ? [sec objectForKey:@"items"] : nil;
@@ -3970,7 +4000,7 @@ static NSData *MovieGenreBody(NSURLRequest *request, NSString **errOut) {
 
 // --- charts -------------------------------------------------------------------
 // The sidebar charts are app routes with three body shapes:
-//  - /chart/top, /chart/bottom, /chart/tv: IMTitleListAppResponse, like
+//  - /chart/top, /chart/bottom, /chart/tv (Popular TV): IMTitleListAppResponse, like
 //    /moviegenre (data.list.label, data.list.list[] of IMAppTitle);
 //  - /chart/moviemeter, /chart/starmeter: data.list[] of {object, rank, prev},
 //    `object` an IMAppTitle or an IMName;
@@ -4034,8 +4064,9 @@ static NSData *ChartBodyUncached(NSString *path, NSURLRequest *request, NSString
             raw = TmdbPages(@"discover/movie?sort_by=vote_average.asc&vote_count.gte=1000", 5, 100);
             label = @"Bottom 100 movies as rated on TMDB";
         } else {
-            raw = TmdbPages(@"tv/top_rated", 13, 250);
-            label = @"Top 250 TV shows as rated on TMDB";
+            // The app's TV chart is "Popular TV" ("Top %u TV shows viewed").
+            raw = TmdbPages(@"tv/popular", 5, 100);
+            label = @"Popular TV shows on TMDB";
             kind = @"tv";
         }
         NSMutableArray *list = [NSMutableArray array];
