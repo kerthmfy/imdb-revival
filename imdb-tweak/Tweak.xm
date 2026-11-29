@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.50-namepages"
+#define kBuildTag @"4.51-titledetails"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -270,9 +270,10 @@ static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut);
 static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut, NSMutableDictionary **metaOut);
 // What `tmdbMeta` in a title cache entry records: which shape of TMDB answer the
 // entry holds. 1 = overview + backdrop (4.41), 2 = adds `stills` (4.48),
-// 3 = cast entries carry `tmdbId` (4.50). An entry below the current value is
-// refetched once.
-#define kTmdbMetaVersion 3
+// 3 = cast entries carry `tmdbId` (4.50), 4 = adds `tmdbKind`, `tagline` and
+// `similar` from the details request (4.51). An entry below the current value
+// is refetched once.
+#define kTmdbMetaVersion 4
 #define kTmdbStillsMax 12
 #define kHeroImagesMax 5
 static NSString *TitleInfoSource(void);
@@ -1245,6 +1246,20 @@ static NSArray *TitlePhotoImagesFromInfo(NSDictionary *info) {
     return out;
 }
 
+// OMDb's "31 Mar 1999" -> "1999-03-31" (IMTitleRelease reads yyyy-MM-dd).
+static NSString *ISODateFromOmdb(id v) {
+    if (![v isKindOfClass:[NSString class]] || ![(NSString *)v length]) return nil;
+    NSDateFormatter *in = [[[NSDateFormatter alloc] init] autorelease];
+    [in setLocale:[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease]];
+    [in setDateFormat:@"dd MMM yyyy"];
+    NSDate *d = [in dateFromString:v];
+    if (!d) return nil;
+    NSDateFormatter *out = [[[NSDateFormatter alloc] init] autorelease];
+    [out setLocale:[in locale]];
+    [out setDateFormat:@"yyyy-MM-dd"];
+    return [out stringFromDate:d];
+}
+
 static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *info) {
     if (!body || !info) return;
     NSMutableDictionary *base = [NSMutableDictionary dictionary];
@@ -1256,7 +1271,55 @@ static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *in
     if (runtime) [base setObject:runtime forKey:@"runningTimeInMinutes"];
     NSMutableDictionary *img = PosterImageFromInfo(info);
     if (img) [base setObject:img forKey:@"image"];
+    // `identifier` splits this on "/"; the real API's form is /title/<tconst>/.
+    NSString *tconst = [info objectForKey:@"tconst"];
+    if ([tconst length]) [base setObject:[NSString stringWithFormat:@"/title/%@/", tconst] forKey:@"id"];
+    // Raw types the app knows: movie, tvSeries, tvMiniSeries, short, video, ...
+    BOOL isTV = [[info objectForKey:@"tmdbKind"] isEqual:@"tv"];
+    [base setObject:(isTV ? @"tvSeries" : @"movie") forKey:@"titleType"];
     [body setObject:base forKey:@"base"];
+
+    // Storyline and Details (IMGenre, IMTitleRelease, IMTitleRuntime, IMCertificate).
+    NSArray *genres = [info objectForKey:@"genres"];
+    if ([genres isKindOfClass:[NSArray class]] && [genres count]) [body setObject:genres forKey:@"genres"];
+    NSString *isoDate = ISODateFromOmdb([info objectForKey:@"released"]);
+    if (isoDate) {
+        [body setObject:[NSDictionary dictionaryWithObjectsAndKeys:isoDate, @"date", nil] forKey:@"release"];
+    }
+    if (runtime) {
+        [body setObject:[NSArray arrayWithObject:
+                         [NSDictionary dictionaryWithObject:runtime forKey:@"timeMinutes"]]
+                 forKey:@"runningTimes"];
+    }
+    NSString *cert = [info objectForKey:@"certificate"];
+    if ([cert isKindOfClass:[NSString class]] && [cert length] && ![cert isEqualToString:@"N/A"]) {
+        [body setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                         cert, @"certificate", cert, @"rating", @"", @"attr", nil] forKey:@"certificate"];
+    }
+    NSString *tagline = [info objectForKey:@"tagline"];
+    if ([tagline isKindOfClass:[NSString class]] && [tagline length]) {
+        [body setObject:tagline forKey:@"tagline"];
+        [body setObject:[NSNumber numberWithInt:1] forKey:@"taglineCount"];
+    }
+
+    // More Like This: IMZuluTitle {id, title, year, titleType, image, rating, ratingCount}.
+    NSMutableArray *sims = [NSMutableArray array];
+    for (NSDictionary *e in ([[info objectForKey:@"similar"] isKindOfClass:[NSArray class]]
+                             ? [info objectForKey:@"similar"] : [NSArray array])) {
+        if (![e isKindOfClass:[NSDictionary class]]) continue;
+        NSMutableDictionary *t = [NSMutableDictionary dictionary];
+        [t setObject:[NSString stringWithFormat:@"/title/%@/", [e objectForKey:@"tconst"]] forKey:@"id"];
+        [t setObject:[e objectForKey:@"title"] forKey:@"title"];
+        [t setObject:([[e objectForKey:@"kind"] isEqual:@"tv"] ? @"tvSeries" : @"movie") forKey:@"titleType"];
+        NSNumber *y = ZuluNumber([e objectForKey:@"year"]);
+        if (y) [t setObject:y forKey:@"year"];
+        NSDictionary *pimg = [e objectForKey:@"poster"] ? TmdbImage([e objectForKey:@"poster"], 500, 750) : nil;
+        if (pimg) [t setObject:pimg forKey:@"image"];
+        if ([e objectForKey:@"rating"]) [t setObject:[e objectForKey:@"rating"] forKey:@"rating"];
+        if ([e objectForKey:@"votes"]) [t setObject:[e objectForKey:@"votes"] forKey:@"ratingCount"];
+        [sims addObject:t];
+    }
+    [body setObject:sims forKey:@"similarities"];
 
     NSMutableDictionary *ratings = [NSMutableDictionary dictionary];
     NSNumber *rating = ZuluNumber([info objectForKey:@"rating"]);
@@ -2827,6 +2890,51 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
         }
         // Written even when empty, so "no stills" is cached as an answer.
         [*metaOut setObject:stills forKey:@"stills"];
+
+        // Details with recommendations: the tagline and More Like This. Each
+        // recommended title carries a synthetic tconst (tt99/tt98 + TMDB id),
+        // resolved only if it is opened.
+        [*metaOut setObject:kind forKey:@"tmdbKind"];
+        NSString *detailsURL = [NSString stringWithFormat:
+                                @"https://api.themoviedb.org/3/%@/%@?append_to_response=recommendations&api_key=%@",
+                                kind, [movieId stringValue], key];
+        NSData *dbody = FetchHTTPS([NSURL URLWithString:detailsURL], 8.0, NULL, NULL, NULL);
+        id droot = dbody ? [NSJSONSerialization JSONObjectWithData:dbody options:0 error:NULL] : nil;
+        if ([droot isKindOfClass:[NSDictionary class]]) {
+            NSString *tagline = TmdbString(droot, @"tagline");
+            if ([tagline length]) [*metaOut setObject:tagline forKey:@"tagline"];
+            id recs = [[droot objectForKey:@"recommendations"] isKindOfClass:[NSDictionary class]]
+                      ? [[droot objectForKey:@"recommendations"] objectForKey:@"results"] : nil;
+            NSMutableArray *similar = [NSMutableArray array];
+            if ([recs isKindOfClass:[NSArray class]]) {
+                for (id r in recs) {
+                    if ([similar count] >= 12) break;
+                    if (![r isKindOfClass:[NSDictionary class]]) continue;
+                    NSString *rkind = TmdbString(r, @"media_type");
+                    if (![rkind length]) rkind = kind;
+                    NSString *tid = SyntheticTconst(rkind, [r objectForKey:@"id"]);
+                    NSString *rt = TmdbString(r, @"title");
+                    if (![rt length]) rt = TmdbString(r, @"name");
+                    if (![tid length] || ![rt length]) continue;
+                    NSMutableDictionary *e = [NSMutableDictionary dictionary];
+                    [e setObject:tid forKey:@"tconst"];
+                    [e setObject:rt forKey:@"title"];
+                    [e setObject:rkind forKey:@"kind"];
+                    NSString *date = TmdbString(r, @"release_date");
+                    if (![date length]) date = TmdbString(r, @"first_air_date");
+                    if ([date length] >= 4) [e setObject:[date substringToIndex:4] forKey:@"year"];
+                    NSString *poster = TmdbString(r, @"poster_path");
+                    if ([poster hasPrefix:@"/"]) poster = [poster substringFromIndex:1];
+                    if ([poster length]) [e setObject:poster forKey:@"poster"];
+                    id va = [r objectForKey:@"vote_average"];
+                    if ([va isKindOfClass:[NSNumber class]]) [e setObject:va forKey:@"rating"];
+                    id vc = [r objectForKey:@"vote_count"];
+                    if ([vc isKindOfClass:[NSNumber class]]) [e setObject:vc forKey:@"votes"];
+                    [similar addObject:e];
+                }
+            }
+            [*metaOut setObject:similar forKey:@"similar"];
+        }
     }
 
     // /tv/<id>/credits carries the same cast shape as the movie route: name,
@@ -5049,6 +5157,60 @@ static id PlotValueFromHalves(id object, NSString *selectorName) {
     return nil;
 }
 
+// Name page "All Filmography" never appeared on 4.50 although known_for was
+// parsed. Log the gate's verdict and what it counted.
+%hook IMNamePageAllFilmographyWidget
++ (BOOL)shouldShowWidgetWithData:(id)data widgetArgs:(id)args {
+    BOOL r = NO;
+    @try {
+        r = %orig;
+    } @catch (NSException *e) {
+        LogException(@"flmShouldShow", e);
+    }
+    NSUInteger n = 0;
+    id app = nil;
+    @try {
+        if ([data respondsToSelector:@selector(knownFor)]) n = [[data performSelector:@selector(knownFor)] count];
+        if ([data respondsToSelector:@selector(app)]) app = [data performSelector:@selector(app)];
+    } @catch (NSException *e) { LogException(@"flmProbe", e); }
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+               @"flmwidget", @"event", @"shouldShow", @"where", ProbeISO8601(), @"ts",
+               [NSNumber numberWithBool:r], @"result",
+               [NSNumber numberWithUnsignedInteger:n], @"known_for",
+               (data ? NSStringFromClass([data class]) : @"nil"), @"data_class",
+               (app ? NSStringFromClass([app class]) : @"nil"), @"app_class", nil]);
+    return r;
+}
+%end
+
+// Tapping a photo opened nothing on 4.50. Trace the tap to the viewer.
+%hook IMTitlePagePhotosWidget
+- (void)collectionView:(id)cv didSelectItemAtIndexPath:(id)ip {
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+               @"photostap", @"event", @"didSelect", @"where", ProbeISO8601(), @"ts",
+               [NSNumber numberWithInteger:[(NSIndexPath *)ip row]], @"item",
+               [NSNumber numberWithInteger:[(NSIndexPath *)ip section]], @"section", nil]);
+    @try {
+        %orig;
+    } @catch (NSException *e) {
+        LogException(@"photosTap", e);
+    }
+}
+%end
+
+%hook IMPhotoContainerViewController
++ (id)photoViewerForPhotos:(id)photos initialIndex:(NSInteger)i forConst:(id)c nextResponder:(id)nr pageTypeId:(id)pt {
+    id v = %orig;
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+               @"photostap", @"event", @"viewer", @"where", ProbeISO8601(), @"ts",
+               [NSNumber numberWithUnsignedInteger:[photos respondsToSelector:@selector(count)] ? [photos count] : 0], @"photos",
+               (c ? NSStringFromClass([c class]) : @"nil"), @"const_class",
+               (nr ? NSStringFromClass([nr class]) : @"nil"), @"next_responder",
+               (v ? NSStringFromClass([v class]) : @"nil"), @"result", nil]);
+    return v;
+}
+%end
+
 %hook IMTitleMaindetailsAggregatedResponse
 
 - (id)plotOutline {
@@ -5077,6 +5239,14 @@ static id PlotValueFromHalves(id object, NSString *selectorName) {
 // there is no screenshot tool on this device, and a page can load its data while
 // still being replaced by an error view.
 %hook UIViewController
+
+- (void)presentViewController:(UIViewController *)vc animated:(BOOL)a completion:(id)c {
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+               @"present", @"event", ProbeISO8601(), @"ts",
+               NSStringFromClass([self class]), @"presenter",
+               (vc ? NSStringFromClass([vc class]) : @"nil"), @"presented", nil]);
+    %orig;
+}
 
 - (void)viewDidAppear:(BOOL)animated {
     NSString *cls = NSStringFromClass([self class]);
