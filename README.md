@@ -453,6 +453,34 @@ kept only as a diagnostic for measuring what the device itself can handshake wit
 Both the Mac and the iPad are on DHCP here — re-check `ipconfig getifaddr en0` before wiring the
 device, since the shim host address has already moved once.
 
+### 4.41 — the Overview text, and a wide still at the top of a title page
+
+The title page drew cast and headshots but its **Overview** section was empty. The plot text is
+OMDb's (`?i=<tconst>&plot=short`), stored with the entry as `plot`, written into the maindetails
+body as `plot.outline` and `best_plot.outline`, and into the auxiliary body as the `oplot`/`plotd`
+widget data. `IMTitlePagePlotSummaryWidget` does not read a dictionary: its `textBlockForData:`
+path calls `bestPlot`, `plotOutline`, `hasMorePlot` and `tagline` on the data object, which is an
+`IMTitleMaindetails*Response` — so the section lives or dies by what the maindetails route answers,
+not by the widget map.
+
+The same `/find/<tconst>` request the cast row already makes also returns `overview` (the synopsis)
+and `backdrop_path` (the wide still), and both were being thrown away. Now:
+
+- `FetchTmdbCastMeta()` hands back the cast **and** those two fields, so a film OMDb has nothing for
+  still gets a synopsis, and the synopsis is written into `plot`, `best_plot` and the `oplot`/`plotd`
+  widgets (as `plot` **and** `outline`, plus a `hasMorePlot` flag, because the two readers disagree
+  on the name);
+- the title page's **hero** (`IMConstPageHeroImageWidget`, `hero`) gets the TMDB backdrop at 1280×720
+  through the `/images/tmdb/` relay — the same field the home carousel draws — with the portrait
+  poster as the fallback and still on `pstr`. A 2:3 poster in a wide band leaves two empty sides.
+
+Entries already on disk were written before those fields were kept, and a 30-day TTL would have held
+the blank Overview there: a title cache entry **without `tmdbMeta` now counts as stale**, refetched
+once and rewritten with it. The serve log gained `plot_len`, `plot_source` (`omdb`|`overview`) and
+`hero_image` (`backdrop`), so a blank section can be told apart from a blank payload.
+
+Build `4.41-titleplot`. Not yet confirmed on the glass.
+
 ### 4.40 — the hero was in the payload, and the cache kept it out
 
 The hero band stayed blank after 4.39 even though the code was right, and the log said why in two

@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.40-hero2"
+#define kBuildTag @"4.41-titleplot"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -267,11 +267,13 @@ static NSString *LoadTLSFix(void) {
 // thread so a dead host cannot stall the launch.
 static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSString **errOut);
 static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut);
+static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut, NSMutableDictionary **metaOut);
 static NSString *TitleInfoSource(void);
 static NSData *FetchHTTPS(NSURL *url, NSTimeInterval timeout, NSInteger *statusOut,
                           NSString **ctypeOut, NSString **errOut);
 static NSString *APIKey(NSString *name);
 static NSString *TmdbString(id root, NSString *key);
+static NSDictionary *TmdbImage(NSString *file, NSInteger width, NSInteger height);
 static NSArray *UpcomingMovies(void);
 static NSArray *ComingSoonGroupsFrom(NSArray *movies);
 static NSArray *HeroVideosFrom(NSArray *movies);
@@ -939,8 +941,15 @@ static NSDictionary *CachedTitleInfo(NSString *tconst) {
     }
     if (raw) {
         id stamp = [raw objectForKey:@"fetched"];
-        if ([stamp respondsToSelector:@selector(longLongValue)] &&
-            (long long)time(NULL) - [stamp longLongValue] > kTitleInfoTTL) {
+        // An entry without `tmdbMeta` was written before the overview and the
+        // wide backdrop were kept from the /find answer, so it would answer a
+        // blank Overview and a poster in the banner for 30 days. Same lesson as
+        // the home cache in 4.40: a cache fresher than the code that fills it is
+        // stale.
+        BOOL oldShape = ([raw objectForKey:@"tmdbMeta"] == nil);
+        if (oldShape ||
+            ([stamp respondsToSelector:@selector(longLongValue)] &&
+             (long long)time(NULL) - [stamp longLongValue] > kTitleInfoTTL)) {
             expired = YES;
             [gTitleInfo removeObjectForKey:tconst];
         } else {
@@ -1103,14 +1112,21 @@ static void ApplyTitleInfoToTitleData(NSMutableDictionary *d, NSDictionary *info
         [d removeObjectForKey:k];
     }
 
-    // --- what OMDb did confirm -------------------------------------------------
+    // --- the synopsis ---------------------------------------------------------
+    // OMDb's short plot first: one or two sentences, which is the shape the
+    // Overview row draws. TMDB's overview is the fallback — the /find answer the
+    // cast row already needs carries it — so a film OMDb knows nothing about
+    // gets text instead of an empty section.
     NSString *plot = [info objectForKey:@"plot"];
+    if (![plot isKindOfClass:[NSString class]] || ![plot length]) {
+        plot = [info objectForKey:@"overview"];
+    }
     if ([plot isKindOfClass:[NSString class]] && [plot length]) {
         [d setObject:[NSDictionary dictionaryWithObjectsAndKeys:
                       plot, @"outline", @"", @"more", nil] forKey:@"plot"];
         [d setObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                      plot, @"outline", [NSNumber numberWithInt:0], @"total_summaries", nil]
-              forKey:@"best_plot"];
+                      plot, @"outline", [NSNumber numberWithInt:0], @"total_summaries",
+                      @"", @"more", nil] forKey:@"best_plot"];
     }
     if ([info objectForKey:@"rating"]) [d setObject:[info objectForKey:@"rating"] forKey:@"rating"];
     if ([info objectForKey:@"votes"]) [d setObject:[info objectForKey:@"votes"] forKey:@"num_votes"];
@@ -1178,7 +1194,17 @@ static NSMutableDictionary *TitleWidgetsFromInfo(NSDictionary *info) {
     if (type) [hero setObject:type forKey:@"type"];
     [hero setObject:[info objectForKey:@"tconst"] forKey:@"tconst"];
     [hero setObject:[NSArray array] forKey:@"genres"];
-    if (img) {
+    // The hero is the wide banner at the top of the page, so it gets TMDB's
+    // backdrop — the same field the home carousel draws — with the portrait
+    // poster as the fallback and still on the `pstr` widget. A landscape still
+    // fills the band; a 2:3 poster in the same slot leaves two empty sides.
+    NSString *backdrop = [info objectForKey:@"backdrop"];
+    NSDictionary *wide = [backdrop length] ? TmdbImage(backdrop, 1280, 720) : nil;
+    if (wide) {
+        [hero setObject:wide forKey:@"image"];
+        [hero setObject:[wide objectForKey:@"url"] forKey:@"imageURL"];
+        if (img) [hero setObject:img forKey:@"poster"];
+    } else if (img) {
         [hero setObject:img forKey:@"image"];
         [hero setObject:img forKey:@"poster"];
         [hero setObject:poster forKey:@"imageURL"];
@@ -1213,12 +1239,19 @@ static NSMutableDictionary *TitleWidgetsFromInfo(NSDictionary *info) {
                forKey:@"photos"];
     [widgets setObject:photos forKey:@"phtos"];
 
-    // Plot and genres come from OMDb; an absent value stays empty rather than
-    // borrowing the archived film's.
+    // Plot and genres come from OMDb, with TMDB's overview behind it; an absent
+    // value stays empty rather than borrowing the archived film's. Both spellings
+    // of the text are carried: the fixture uses `plot`, the maindetails model
+    // names the same field `outline`.
     NSString *plot = [info objectForKey:@"plot"];
+    if (![plot isKindOfClass:[NSString class]] || ![plot length]) {
+        plot = [info objectForKey:@"overview"];
+    }
+    if (![plot isKindOfClass:[NSString class]]) plot = @"";
     NSDictionary *plotWidget = [NSDictionary dictionaryWithObjectsAndKeys:
-                                (([plot isKindOfClass:[NSString class]]) ? plot : @""), @"plot",
-                                [NSNumber numberWithBool:NO], @"has_more", nil];
+                                plot, @"plot", plot, @"outline",
+                                [NSNumber numberWithBool:NO], @"has_more",
+                                [NSNumber numberWithBool:NO], @"hasMorePlot", nil];
     [widgets setObject:plotWidget forKey:@"oplot"];
     [widgets setObject:plotWidget forKey:@"plotd"];
 
@@ -2476,7 +2509,13 @@ static NSMutableDictionary *FetchOmdbInfo(NSString *tconst, NSString **errOut) {
 
 // Two requests, only on the full-credits route: find the movie from the IMDb id,
 // then its credits. Returns [{name, character, profile}] or nil.
-static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut) {
+// The /find answer carries more than the cast: `overview` is the synopsis and
+// `backdrop_path` the wide still, and both come back on the same request the
+// cast row already pays for. `metaOut` hands them to the caller instead of
+// throwing them away.
+static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
+                                  NSMutableDictionary **metaOut) {
+    if (metaOut) *metaOut = nil;
     NSString *key = APIKey(@"TMDBAPIKey");
     if (!key) {
         if (errOut) *errOut = @"no TMDB key";
@@ -2508,6 +2547,16 @@ static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut) {
         if (errOut) *errOut = @"tmdb: no movie or tv result";
         return nil;
     }
+    if (metaOut) {
+        NSMutableDictionary *meta = [NSMutableDictionary dictionary];
+        NSString *overview = TmdbString(picked, @"overview");
+        if ([overview length]) [meta setObject:overview forKey:@"overview"];
+        NSString *backdrop = TmdbString(picked, @"backdrop_path");
+        if ([backdrop hasPrefix:@"/"]) backdrop = [backdrop substringFromIndex:1];
+        if ([backdrop length]) [meta setObject:backdrop forKey:@"backdrop"];
+        *metaOut = meta;
+    }
+
     id movieId = [picked objectForKey:@"id"];
     if (![movieId respondsToSelector:@selector(stringValue)]) return nil;
 
@@ -2545,6 +2594,11 @@ static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut) {
         [out addObject:e];
     }
     return out;
+}
+
+// Callers that only want the cast keep this name.
+static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut) {
+    return FetchTmdbCastMeta(tconst, errOut, NULL);
 }
 
 static NSString *TmdbString(id root, NSString *key) {
@@ -2951,10 +3005,17 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
         // The page's cast row needs a character and a headshot per person; OMDb
         // has neither. Fetch once and keep it with the entry so the title page
         // and the full cast list never disagree.
-        if (![info objectForKey:@"tmdbCast"]) {
+        // The same /find answer carries the overview and the wide backdrop, so
+        // the synopsis and the page's banner cost nothing extra. `tmdbMeta`
+        // records that the attempt was made: an entry without it was written
+        // before these two fields existed and is treated as stale.
+        if (![info objectForKey:@"tmdbCast"] || ![info objectForKey:@"tmdbMeta"]) {
             NSString *tmdbErr = nil;
-            NSArray *tmdbCast = FetchTmdbCast(tconst, &tmdbErr);
+            NSMutableDictionary *tmdbMeta = nil;
+            NSArray *tmdbCast = FetchTmdbCastMeta(tconst, &tmdbErr, &tmdbMeta);
             if ([tmdbCast count]) [info setObject:tmdbCast forKey:@"tmdbCast"];
+            if ([tmdbMeta count]) [info addEntriesFromDictionary:tmdbMeta];
+            if (tmdbCast || tmdbMeta) [info setObject:[NSNumber numberWithInt:1] forKey:@"tmdbMeta"];
         }
 
         NSString *omdbErr = nil;
@@ -3509,12 +3570,16 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     // kept with the rest of the entry so a second open is free.
     NSString *routeName = RouteNameForRequest(request);
     if (info && [routeName isEqualToString:@"fullcredits.json"] &&
-        ![[info objectForKey:@"tmdbCast"] isKindOfClass:[NSArray class]]) {
+        (![[info objectForKey:@"tmdbCast"] isKindOfClass:[NSArray class]] ||
+         ![info objectForKey:@"tmdbMeta"])) {
         NSString *tmdbErr = nil;
-        NSArray *tmdbCast = FetchTmdbCast(tconst, &tmdbErr);
-        if ([tmdbCast count]) {
+        NSMutableDictionary *tmdbMeta = nil;
+        NSArray *tmdbCast = FetchTmdbCastMeta(tconst, &tmdbErr, &tmdbMeta);
+        if ([tmdbCast count] || [tmdbMeta count]) {
             NSMutableDictionary *merged = [[info mutableCopy] autorelease];
-            [merged setObject:tmdbCast forKey:@"tmdbCast"];
+            if ([tmdbCast count]) [merged setObject:tmdbCast forKey:@"tmdbCast"];
+            if ([tmdbMeta count]) [merged addEntriesFromDictionary:tmdbMeta];
+            [merged setObject:[NSNumber numberWithInt:1] forKey:@"tmdbMeta"];
             info = merged;
             [gTitleInfoLock lock];
             [gTitleInfo setObject:merged forKey:tconst];
@@ -3552,6 +3617,18 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
                           ([stars isKindOfClass:[NSArray class]] ? [stars count] : 0)]
                   forKey:@"stars"];
         if ([info objectForKey:@"poster"]) [extra setObject:[info objectForKey:@"poster"] forKey:@"poster"];
+        // The Overview and the banner: a length here proves the body carries text
+        // and a wide image, not that they were drawn.
+        id plot = [info objectForKey:@"plot"];
+        if (![plot isKindOfClass:[NSString class]] || ![plot length]) {
+            plot = [info objectForKey:@"overview"];
+        }
+        if ([plot isKindOfClass:[NSString class]]) {
+            [extra setObject:[NSNumber numberWithUnsignedInteger:[plot length]] forKey:@"plot_len"];
+        }
+        if ([info objectForKey:@"overview"]) [extra setObject:@"overview" forKey:@"plot_source"];
+        else if ([info objectForKey:@"plot"]) [extra setObject:@"omdb" forKey:@"plot_source"];
+        if ([info objectForKey:@"backdrop"]) [extra setObject:@"backdrop" forKey:@"hero_image"];
     }
     if (liveErr) [extra setObject:liveErr forKey:@"live_error"];
     ProbeLogRequest(request, @"serve", extra);
