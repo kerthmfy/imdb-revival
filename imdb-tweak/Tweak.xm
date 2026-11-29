@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.44-plotsource"
+#define kBuildTag @"4.45-plugshape"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -4255,6 +4255,17 @@ static void InstallDataWrapperAccessorHooks(void) {
 // is one of three things — a dict where a model was expected, a model whose
 // fields are empty, or a widget that never gets data or is hidden. Log all three
 // so the next build is aimed rather than guessed.
+// Short key list for the log: the difference between "the model reads a key we
+// never write" and "the model reads a dictionary that is nil" is one line.
+static NSString *ProbeKeys(id v) {
+    if (!v) return @"nil";
+    if (![v isKindOfClass:[NSDictionary class]]) return NSStringFromClass([v class]);
+    NSArray *keys = [[(NSDictionary *)v allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    if ([keys count] > 24) keys = [keys subarrayWithRange:NSMakeRange(0, 24)];
+    return [NSString stringWithFormat:@"dict(%lu):%@", (unsigned long)[(NSDictionary *)v count],
+            [keys componentsJoinedByString:@","]];
+}
+
 // Does this data object hold any plot text under either name the model uses?
 // `plotOutline` is a string, `bestPlot` is normally a dictionary; a raw widget
 // dictionary carries the text under `plot`.
@@ -4305,6 +4316,40 @@ static BOOL PlotWidgetHasText(id data) {
                (data ? NSStringFromClass([data class]) : @"nil"), @"data_class",
                [NSNumber numberWithBool:r], @"result",
                [NSNumber numberWithBool:has], @"has_text", nil]);
+    // What the model resolves against: `rawData` is the whole body, `responseData`
+    // is `rawData[keyForDataDictionaryInResponse]` — the dictionary every title
+    // getter reads. Log both shapes so a key mismatch is visible, not inferred.
+    NSMutableDictionary *shape = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                  @"plotwidget", @"event", @"shape", @"where",
+                                  ProbeISO8601(), @"ts",
+                                  [NSNumber numberWithInt:(int)getpid()], @"pid", nil];
+    if ([data respondsToSelector:@selector(rawData)]) {
+        [shape setObject:ProbeKeys([data performSelector:@selector(rawData)]) forKey:@"rawData"];
+    }
+    if ([data respondsToSelector:@selector(responseData)]) {
+        id rd = [data performSelector:@selector(responseData)];
+        [shape setObject:ProbeKeys(rd) forKey:@"responseData"];
+        if ([rd isKindOfClass:[NSDictionary class]]) {
+            id plot = [(NSDictionary *)rd objectForKey:@"plot"];
+            id best = [(NSDictionary *)rd objectForKey:@"best_plot"];
+            [shape setObject:ProbeKeys(plot) forKey:@"plot"];
+            [shape setObject:ProbeKeys(best) forKey:@"best_plot"];
+            if ([plot isKindOfClass:[NSDictionary class]]) {
+                id o = [(NSDictionary *)plot objectForKey:@"outline"];
+                [shape setObject:([o isKindOfClass:[NSString class]]
+                                  ? [NSNumber numberWithUnsignedInteger:[o length]] : ProbeKeys(o))
+                          forKey:@"plot_outline"];
+            }
+        }
+    }
+    if ([data respondsToSelector:@selector(plotOutline)]) {
+        id p = [data performSelector:@selector(plotOutline)];
+        [shape setObject:([p isKindOfClass:[NSString class]]
+                          ? [NSNumber numberWithUnsignedInteger:[p length]] : ProbeKeys(p))
+                  forKey:@"plotOutline"];
+    }
+    ProbeEmit(shape);
+
     if (has && !r) return YES;
     return r;
 }
