@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.55-oneknownfor"
+#define kBuildTag @"4.56-charts"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -3795,6 +3795,8 @@ static NSString *ExtraRouteName(NSURLRequest *request) {
     if ([host isEqualToString:@"app.imdb.com"] && [path isEqualToString:@"/moviegenre"]) return @"moviegenre";
     if ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/name/"] &&
         [path hasSuffix:@"/filmography"]) return @"name-filmography";
+    if ([host isEqualToString:@"app.imdb.com"] &&
+        ([path hasPrefix:@"/chart/"] || [path isEqualToString:@"/boxoffice"])) return @"chart";
     return nil;
 }
 
@@ -3964,6 +3966,168 @@ static NSData *MovieGenreBody(NSURLRequest *request, NSString **errOut) {
                           [NSNumber numberWithInt:0], @"start",
                           [NSNumber numberWithUnsignedInteger:[list count]], @"limit", nil];
     return [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+}
+
+// --- charts -------------------------------------------------------------------
+// The sidebar charts are app routes with three body shapes:
+//  - /chart/top, /chart/bottom, /chart/tv: IMTitleListAppResponse, like
+//    /moviegenre (data.list.label, data.list.list[] of IMAppTitle);
+//  - /chart/moviemeter, /chart/starmeter: data.list[] of {object, rank, prev},
+//    `object` an IMAppTitle or an IMName;
+//  - /boxoffice: IMBoxOfficeAppResponse, data.list.list[] of {title, rank,
+//    gross, weekend}. TMDB has no weekend grosses, so the amounts are left out.
+// Every list is TMDB's, its titles and names carrying synthetic ids. A chart is
+// built once per launch: Top 250 is 13 serial TMDB pages.
+static NSMutableDictionary *gChartCache = nil;
+
+static NSArray *TmdbPages(NSString *path, int pages, NSUInteger cap) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSString *sep = ([path rangeOfString:@"?"].location == NSNotFound) ? @"?" : @"&";
+    for (int pg = 1; pg <= pages && [out count] < cap; pg++) {
+        id root = TmdbGetJSON([NSString stringWithFormat:@"%@%@page=%d", path, sep, pg]);
+        id page = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"results"] : nil;
+        if (![page isKindOfClass:[NSArray class]] || ![page count]) break;
+        [out addObjectsFromArray:page];
+    }
+    if ([out count] > cap) [out removeObjectsInRange:NSMakeRange(cap, [out count] - cap)];
+    return out;
+}
+
+static NSDictionary *AppTitleFromTmdb(id r, NSString *kind) {
+    if (![r isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *tid = SyntheticTconst(kind, [r objectForKey:@"id"]);
+    NSString *title = TmdbString(r, @"title");
+    if (![title length]) title = TmdbString(r, @"name");
+    if (![tid length] || ![title length]) return nil;
+    NSMutableDictionary *t = [NSMutableDictionary dictionary];
+    [t setObject:tid forKey:@"tconst"];
+    [t setObject:title forKey:@"title"];
+    [t setObject:TmdbYear(r) forKey:@"year"];
+    [t setObject:([kind isEqualToString:@"tv"] ? @"tv_series" : @"feature") forKey:@"type"];
+    NSString *poster = TmdbFile(r, @"poster_path");
+    if (poster) [t setObject:TmdbImage(poster, 500, 750) forKey:@"image"];
+    id va = [r objectForKey:@"vote_average"];
+    if ([va isKindOfClass:[NSNumber class]]) [t setObject:va forKey:@"rating"];
+    id vc = [r objectForKey:@"vote_count"];
+    if ([vc isKindOfClass:[NSNumber class]]) [t setObject:vc forKey:@"num_votes"];
+    return t;
+}
+
+static NSData *ChartEnvelope(NSDictionary *data, NSUInteger count) {
+    NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
+                          [NSNumber numberWithLongLong:(long long)time(NULL) + 3600], @"exp",
+                          data, @"data",
+                          [NSNumber numberWithUnsignedInteger:count], @"total",
+                          [NSNumber numberWithInt:0], @"start",
+                          [NSNumber numberWithUnsignedInteger:count], @"limit", nil];
+    return [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+}
+
+static NSData *ChartBodyUncached(NSString *path, NSURLRequest *request, NSString **errOut) {
+    if ([path isEqualToString:@"/chart/top"] || [path isEqualToString:@"/chart/bottom"] ||
+        [path isEqualToString:@"/chart/tv"]) {
+        NSArray *raw; NSString *label; NSString *kind = @"movie";
+        if ([path isEqualToString:@"/chart/top"]) {
+            raw = TmdbPages(@"movie/top_rated", 13, 250);
+            label = @"Top 250 movies as rated on TMDB";
+        } else if ([path isEqualToString:@"/chart/bottom"]) {
+            raw = TmdbPages(@"discover/movie?sort_by=vote_average.asc&vote_count.gte=1000", 5, 100);
+            label = @"Bottom 100 movies as rated on TMDB";
+        } else {
+            raw = TmdbPages(@"tv/top_rated", 13, 250);
+            label = @"Top 250 TV shows as rated on TMDB";
+            kind = @"tv";
+        }
+        NSMutableArray *list = [NSMutableArray array];
+        for (id r in raw) {
+            NSDictionary *t = AppTitleFromTmdb(r, kind);
+            if (t) [list addObject:t];
+        }
+        if (![list count]) return nil;
+        return ChartEnvelope([NSDictionary dictionaryWithObject:
+                              [NSDictionary dictionaryWithObjectsAndKeys:label, @"label", list, @"list", nil]
+                                                         forKey:@"list"], [list count]);
+    }
+    if ([path isEqualToString:@"/chart/moviemeter"] || [path isEqualToString:@"/chart/starmeter"]) {
+        BOOL stars = [path isEqualToString:@"/chart/starmeter"];
+        NSInteger want = [QueryValue(request, @"count") integerValue];
+        if (want <= 0 || want > 100) want = 100;
+        NSArray *raw = TmdbPages(stars ? @"person/popular" : @"movie/popular", (int)((want + 19) / 20), (NSUInteger)want);
+        NSMutableArray *list = [NSMutableArray array];
+        for (id r in raw) {
+            NSDictionary *object = nil;
+            if (stars) {
+                if (![r isKindOfClass:[NSDictionary class]]) continue;
+                NSString *nconst = SyntheticNconst([r objectForKey:@"id"]);
+                NSString *name = TmdbString(r, @"name");
+                if (![nconst length] || ![name length]) continue;
+                NSMutableDictionary *n = [NSMutableDictionary dictionary];
+                [n setObject:nconst forKey:@"nconst"];
+                [n setObject:name forKey:@"name"];
+                NSString *prof = TmdbFile(r, @"profile_path");
+                if (prof) [n setObject:TmdbImage(prof, 500, 750) forKey:@"image"];
+                // known_for: the line under a name ("Actor, The Matrix").
+                NSMutableArray *kf = [NSMutableArray array];
+                id kfl = [r objectForKey:@"known_for"];
+                if ([kfl isKindOfClass:[NSArray class]]) {
+                    for (id k in (NSArray *)kfl) {
+                        NSString *kk = TmdbString(k, @"media_type");
+                        NSDictionary *t = AppTitleFromTmdb(k, [kk isEqualToString:@"tv"] ? @"tv" : @"movie");
+                        if (t) [kf addObject:[NSDictionary dictionaryWithObjectsAndKeys:t, @"title", @"", @"char", @"", @"attr", nil]];
+                    }
+                }
+                [n setObject:kf forKey:@"known_for"];
+                object = n;
+            } else {
+                object = AppTitleFromTmdb(r, @"movie");
+            }
+            if (!object) continue;
+            [list addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                             object, @"object",
+                             [NSNumber numberWithUnsignedInteger:[list count] + 1], @"rank",
+                             [NSNumber numberWithUnsignedInteger:[list count] + 1], @"prev", nil]];
+        }
+        if (![list count]) return nil;
+        return ChartEnvelope([NSDictionary dictionaryWithObject:list forKey:@"list"], [list count]);
+    }
+    if ([path isEqualToString:@"/boxoffice"]) {
+        NSArray *raw = TmdbPages(@"movie/now_playing?region=US", 1, 10);
+        NSMutableArray *list = [NSMutableArray array];
+        for (id r in raw) {
+            NSDictionary *t = AppTitleFromTmdb(r, @"movie");
+            if (!t) continue;
+            [list addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                             t, @"title", [NSNumber numberWithUnsignedInteger:[list count] + 1], @"rank", nil]];
+        }
+        if (![list count]) return nil;
+        NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
+        [f setDateFormat:@"yyyy-MM-dd"];
+        return ChartEnvelope([NSDictionary dictionaryWithObjectsAndKeys:
+                              [f stringFromDate:[NSDate date]], @"date",
+                              [NSDictionary dictionaryWithObjectsAndKeys:
+                               @"Now in US theaters (TMDB)", @"label", list, @"list", nil], @"list", nil],
+                             [list count]);
+    }
+    if (errOut) *errOut = [NSString stringWithFormat:@"chart %@ not built", path];
+    return nil;
+}
+
+static NSData *ChartBody(NSURLRequest *request, NSString **errOut) {
+    NSString *path = request.URL.path;
+    NSString *key = [NSString stringWithFormat:@"%@?%@", path, QueryValue(request, @"count") ?: @""];
+    EnsureNameState();
+    [gNameLock lock];
+    if (!gChartCache) gChartCache = [[NSMutableDictionary alloc] init];
+    NSData *hit = [[[gChartCache objectForKey:key] retain] autorelease];
+    [gNameLock unlock];
+    if (hit) return hit;
+    NSData *body = ChartBodyUncached(path, request, errOut);
+    if (body) {
+        [gNameLock lock];
+        [gChartCache setObject:body forKey:key];
+        [gNameLock unlock];
+    }
+    return body;
 }
 
 @interface IMDBProtocolResult : NSObject
@@ -4485,6 +4649,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         else if ([route isEqualToString:@"title-plot"]) body = TitlePlotBody(request, &err);
         else if ([route isEqualToString:@"moviegenre"]) body = MovieGenreBody(request, &err);
         else if ([route isEqualToString:@"name-filmography"]) body = NameFilmographyBody(request, &err);
+        else if ([route isEqualToString:@"chart"]) body = ChartBody(request, &err);
     } @catch (NSException *e) {
         LogException(@"extraServe", e);
         body = nil;
