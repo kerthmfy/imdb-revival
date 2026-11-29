@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.54-filmography"
+#define kBuildTag @"4.55-oneknownfor"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -2293,27 +2293,6 @@ static void StripOrientationGate(id node) {
     StripOrientationGate([node objectForKey:@"items"]);
 }
 
-static BOOL InsertKnownForRow(id node) {
-    if (![node isKindOfClass:[NSMutableArray class]]) {
-        if ([node isKindOfClass:[NSDictionary class]]) return InsertKnownForRow([node objectForKey:@"items"]);
-        return NO;
-    }
-    NSMutableArray *items = (NSMutableArray *)node;
-    for (NSUInteger i = 0; i < [items count]; i++) {
-        id it = [items objectAtIndex:i];
-        if ([it isKindOfClass:[NSDictionary class]] && [[it objectForKey:@"name"] isEqual:@"vtls"]) {
-            NSDictionary *kf = [NSDictionary dictionaryWithObjectsAndKeys:
-                                @"widget", @"type", @"IMNamePageKnownForWidget", @"class", @"knwn", @"name",
-                                [NSNumber numberWithInt:240], @"heightMin",
-                                [NSNumber numberWithInt:240], @"heightMax", nil];
-            [items insertObject:kf atIndex:i + 1];
-            return YES;
-        }
-        if (InsertKnownForRow(it)) return YES;
-    }
-    return NO;
-}
-
 // Parts of the served layout that can never work again, found by name rather
 // than position (the device may serve the comingsoon variant of the file):
 //  - "More to Explore" (View on IMDb, Amazon shopping app) on title and name
@@ -2338,10 +2317,9 @@ static void PruneDeadLayout(id data) {
         }];
         [(NSMutableArray *)sections removeObjectsAtIndexes:drop];
         StripOrientationGate(sections);
-        // The app ships IMNamePageKnownForWidget (a poster row of `knownFor`)
-        // but the archived name layout never places it. Put it in the column
-        // beside the portrait, under the vitals, where the page was empty.
-        if ([page isEqualToString:@"name_page"]) InsertKnownForRow(sections);
+        // No Known For row is inserted: once /name/<nconst>/filmography answers
+        // (4.54), the page shows the app's own Known For beside the portrait,
+        // and an inserted IMNamePageKnownForWidget was a second copy (4.52-4.54).
     }
     id sidebar = [data objectForKey:@"side_bar"];
     if ([sidebar isKindOfClass:[NSArray class]]) {
