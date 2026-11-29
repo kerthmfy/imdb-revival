@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.49-herobanner"
+#define kBuildTag @"4.50-namepages"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -269,9 +269,10 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
 static NSArray *FetchTmdbCast(NSString *tconst, NSString **errOut);
 static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut, NSMutableDictionary **metaOut);
 // What `tmdbMeta` in a title cache entry records: which shape of TMDB answer the
-// entry holds. 1 = overview + backdrop (4.41), 2 = adds `stills` (4.48). An entry
-// below the current value is refetched once.
-#define kTmdbMetaVersion 2
+// entry holds. 1 = overview + backdrop (4.41), 2 = adds `stills` (4.48),
+// 3 = cast entries carry `tmdbId` (4.50). An entry below the current value is
+// refetched once.
+#define kTmdbMetaVersion 3
 #define kTmdbStillsMax 12
 #define kHeroImagesMax 5
 static NSString *TitleInfoSource(void);
@@ -286,6 +287,8 @@ static NSArray *HeroVideosFrom(NSArray *movies);
 static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                           NSInteger *statusOut, NSString **routeOut, NSString **ctypeOut);
 static NSString *FirstWidgetTitleIn(id node);
+static BOOL IsNameAppRequest(NSURLRequest *request);
+static BOOL IsNameAuxRequest(NSURLRequest *request);
 
 @interface IMDBLiveTest : NSObject
 - (void)run:(id)ignored;
@@ -1019,6 +1022,38 @@ static NSMutableArray *CastFromStars(NSArray *stars) {
     return out;
 }
 
+// --- synthetic ids ----------------------------------------------------------
+// TMDB answers with its own ids, and every tap-through in the app needs an IMDb
+// id. FetchHTTPS is serialised (concurrent CFNetwork crashed, see FetchHTTPS), so
+// resolving each id up front would hold a page for seconds. Instead the TMDB id
+// travels inside an id the app accepts: `nm99` + 8 digits is TMDB person <n>,
+// `tt99` + 8 digits a TMDB movie, `tt98` + 8 digits a TMDB series. Real IMDb ids
+// are `nm`/`tt` + 7 or 8 digits, so a 12-character id with these prefixes is
+// never a real one. A synthetic title is resolved to its real tconst once, when
+// it is opened; a synthetic name never needs resolving, TMDB answers by its id.
+static NSString *SyntheticId(NSString *prefix, id tmdbId) {
+    if (![tmdbId respondsToSelector:@selector(longLongValue)]) return @"";
+    long long n = [tmdbId longLongValue];
+    if (n <= 0 || n > 99999999LL) return @"";
+    return [NSString stringWithFormat:@"%@%08lld", prefix, n];
+}
+
+static NSString *SyntheticNconst(id personId) { return SyntheticId(@"nm99", personId); }
+
+static NSString *SyntheticTconst(NSString *kind, id tmdbId) {
+    return SyntheticId([kind isEqualToString:@"tv"] ? @"tt98" : @"tt99", tmdbId);
+}
+
+// The TMDB id inside a synthetic id with this prefix, or nil.
+static NSString *TmdbIdFromSynthetic(NSString *ident, NSString *prefix) {
+    if (![ident isKindOfClass:[NSString class]] || [ident length] != 12 || ![ident hasPrefix:prefix]) return nil;
+    for (NSUInteger i = 4; i < 12; i++) {
+        unichar c = [ident characterAtIndex:i];
+        if (c < '0' || c > '9') return nil;
+    }
+    return [[NSNumber numberWithLongLong:[[ident substringFromIndex:4] longLongValue]] stringValue];
+}
+
 // The archive's cast entry is {char, name:{nconst,name,image}}. TMDB supplies the
 // character and a headshot per person; the suggestion API's principal cast is
 // the fallback when TMDB has nothing, so the row is never empty for a known
@@ -1033,7 +1068,8 @@ static NSMutableArray *CastEntriesFromInfo(NSDictionary *info) {
             if (![n isKindOfClass:[NSString class]] || ![n length]) continue;
             NSMutableDictionary *person = [NSMutableDictionary dictionary];
             [person setObject:n forKey:@"name"];
-            [person setObject:@"" forKey:@"nconst"];
+            // Present even when unknown: the aux controller adds it with -addObject:.
+            [person setObject:SyntheticNconst([p objectForKey:@"tmdbId"]) forKey:@"nconst"];
             id img = [p objectForKey:@"image"];
             if ([img isKindOfClass:[NSString class]] && [img length]) {
                 // image.tmdb.org -> ia.media-imdb.com/images/tmdb/<file>, which
@@ -1450,9 +1486,11 @@ static NSDictionary *CreditForName(NSString *name) {
 
 // A credit with the character and portrait TMDB knows. `char`/`characters` are
 // what IMCredit reads; `image` is the headshot URL the list will request.
-static NSDictionary *CreditForPerson(NSString *name, NSString *character, NSString *imageURL) {
+static NSDictionary *CreditForPerson(NSString *name, NSString *character, NSString *imageURL,
+                                     NSString *nconst) {
     NSMutableDictionary *person = [NSMutableDictionary dictionaryWithObject:(name ? name : @"")
                                                                     forKey:@"name"];
+    [person setObject:(nconst ? nconst : @"") forKey:@"nconst"];
     NSDictionary *image = nil;
     if ([imageURL isKindOfClass:[NSString class]] && [imageURL length]) {
         image = [NSDictionary dictionaryWithObjectsAndKeys:
@@ -1493,7 +1531,8 @@ static NSData *FullCreditsForInfo(NSDictionary *info) {
             if (![p isKindOfClass:[NSDictionary class]]) continue;
             [cast addObject:CreditForPerson([p objectForKey:@"name"],
                                             [p objectForKey:@"character"],
-                                            [p objectForKey:@"image"])];
+                                            [p objectForKey:@"image"],
+                                            SyntheticNconst([p objectForKey:@"tmdbId"]))];
         }
     } else {
         // No TMDB: the billed names only. Nothing invented.
@@ -2048,6 +2087,9 @@ static NSString *RouteNameForRequest(NSURLRequest *request) {
 
     if ([path hasPrefix:@"/title/"] && IsDashRoute(path)) return @"md-2012.json";
     if ([path isEqualToString:@"/title/maindetails"]) return @"md-2012.json";
+    // Built from TMDB, no fixture file: answered by -runNameRoute:.
+    if (IsNameAppRequest(request)) return @"name-maindetails";
+    if (IsNameAuxRequest(request)) return @"name-auxiliary";
 
     return nil;
 }
@@ -2146,6 +2188,71 @@ static NSData *JSONErrorBody(NSString *message) {
 // must match what was asked for or the page shows the wrong title's data.
 // `titleInfo` is the live suggestion answer for this tconst, or nil when there is
 // none: nil means the fixture answers and the page still renders its old title.
+// The `titleString` of the first IMSectionHeaderWidget inside a layout node.
+static NSString *SectionHeaderTitle(id node) {
+    if ([node isKindOfClass:[NSArray class]]) {
+        for (id n in (NSArray *)node) {
+            NSString *t = SectionHeaderTitle(n);
+            if (t) return t;
+        }
+        return nil;
+    }
+    if (![node isKindOfClass:[NSDictionary class]]) return nil;
+    if ([[node objectForKey:@"class"] isEqual:@"IMSectionHeaderWidget"]) {
+        id args = [node objectForKey:@"args"];
+        id t = [args isKindOfClass:[NSDictionary class]] ? [args objectForKey:@"titleString"] : nil;
+        if ([t isKindOfClass:[NSString class]]) return t;
+    }
+    return SectionHeaderTitle([node objectForKey:@"items"]);
+}
+
+static void StripOrientationGate(id node) {
+    if ([node isKindOfClass:[NSArray class]]) {
+        for (id n in (NSArray *)node) StripOrientationGate(n);
+        return;
+    }
+    if (![node isKindOfClass:[NSMutableDictionary class]]) return;
+    [(NSMutableDictionary *)node removeObjectForKey:@"showOnlyInOrientation"];
+    StripOrientationGate([node objectForKey:@"items"]);
+}
+
+// Parts of the served layout that can never work again, found by name rather
+// than position (the device may serve the comingsoon variant of the file):
+//  - "More to Explore" (View on IMDb, Amazon shopping app) on title and name
+//    pages: both open services this device cannot use;
+//  - sidebar Showtimes (no showtimes source) and Notifications (push is gone);
+//  - `showOnlyInOrientation` on More Like This, which hid it in landscape.
+static void PruneDeadLayout(id data) {
+    if (![data isKindOfClass:[NSMutableDictionary class]]) return;
+    NSSet *deadHeaders = [NSSet setWithObjects:@"More to Explore", nil];
+    NSSet *deadSidebar = [NSSet setWithObjects:@"mr_1_inth", @"mr_2_inth", @"mr_5_not", @"yls_7_ntfy", nil];
+    for (NSString *page in [NSArray arrayWithObjects:@"title_page", @"name_page", nil]) {
+        id sections = [[data objectForKey:page] isKindOfClass:[NSDictionary class]]
+                      ? [[data objectForKey:page] objectForKey:@"sections"] : nil;
+        if (![sections isKindOfClass:[NSMutableArray class]]) continue;
+        NSMutableIndexSet *drop = [NSMutableIndexSet indexSet];
+        [(NSArray *)sections enumerateObjectsUsingBlock:^(id sec, NSUInteger i, BOOL *stop) {
+            NSString *title = SectionHeaderTitle(sec);
+            if (title && [deadHeaders containsObject:title]) [drop addIndex:i];
+        }];
+        [(NSMutableArray *)sections removeObjectsAtIndexes:drop];
+        StripOrientationGate(sections);
+    }
+    id sidebar = [data objectForKey:@"side_bar"];
+    if ([sidebar isKindOfClass:[NSArray class]]) {
+        for (id sec in (NSArray *)sidebar) {
+            id items = [sec isKindOfClass:[NSDictionary class]] ? [sec objectForKey:@"items"] : nil;
+            if (![items isKindOfClass:[NSMutableArray class]]) continue;
+            NSMutableIndexSet *drop = [NSMutableIndexSet indexSet];
+            [(NSArray *)items enumerateObjectsUsingBlock:^(id it, NSUInteger i, BOOL *stop) {
+                id n = [it isKindOfClass:[NSDictionary class]] ? [it objectForKey:@"name"] : nil;
+                if ([n isKindOfClass:[NSString class]] && [deadSidebar containsObject:n]) [drop addIndex:i];
+            }];
+            [(NSMutableArray *)items removeObjectsAtIndexes:drop];
+        }
+    }
+}
+
 static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                           NSInteger *statusOut, NSString **routeOut, NSString **ctypeOut) {
     if (ctypeOut) *ctypeOut = @"application/json";
@@ -2203,9 +2310,13 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                 ? [[(NSDictionary *)croot objectForKey:@"data"] objectForKey:@"device_config"] : nil;
         id features = [dc isKindOfClass:[NSMutableDictionary class]] ? [dc objectForKey:@"features"] : nil;
         if ([features isKindOfClass:[NSMutableDictionary class]]) {
-            [(NSMutableDictionary *)features setObject:
-             [NSDictionary dictionaryWithObject:[NSNumber numberWithBool:YES] forKey:@"enabled"]
-                                                forKey:@"titleHeroImages"];
+            // nameHeroImages is the same gate for a name page's banner.
+            for (NSString *f in [NSArray arrayWithObjects:@"titleHeroImages", @"nameHeroImages", nil]) {
+                [(NSMutableDictionary *)features setObject:
+                 [NSDictionary dictionaryWithObject:[NSNumber numberWithBool:YES] forKey:@"enabled"]
+                                                    forKey:f];
+            }
+            PruneDeadLayout([(NSDictionary *)croot objectForKey:@"data"]);
             NSData *cout = [NSJSONSerialization dataWithJSONObject:croot options:0 error:NULL];
             if (cout) return cout;
         }
@@ -2742,6 +2853,9 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
         NSMutableDictionary *e = [NSMutableDictionary dictionary];
         [e setObject:name forKey:@"name"];
         if ([character length]) [e setObject:character forKey:@"character"];
+        // The person's TMDB id: it becomes the synthetic nconst a tap opens.
+        id pid = [p objectForKey:@"id"];
+        if ([pid isKindOfClass:[NSNumber class]]) [e setObject:pid forKey:@"tmdbId"];
         // TMDB serves headshots; the app asks for whatever URL the payload
         // carries, and this one is https like the Amazon posters it already
         // loads.
@@ -3214,6 +3328,271 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
 
 // What a worker produces. It travels to the client thread in one performSelector,
 // so the fetch and the client callback never share a thread.
+// --- name pages and synthetic titles ----------------------------------------
+// A name page is two requests, like a title page: `app.imdb.com/name/<nconst>/
+// maindetails` (the app half, IMNameMaindetailsAppResponse) and the
+// `name-auxiliary-v5.jstl` template (the zulu half, whose getters read the whole
+// body). Both are answered from one TMDB /person request.
+static BOOL IsNameAppRequest(NSURLRequest *request) {
+    NSString *host = [request.URL.host lowercaseString];
+    NSString *path = request.URL.path ? request.URL.path : @"";
+    return [host isEqualToString:@"app.imdb.com"] && [path hasPrefix:@"/name/"] &&
+           [path rangeOfString:@"maindetails"].location != NSNotFound;
+}
+
+static BOOL IsNameAuxRequest(NSURLRequest *request) {
+    NSString *host = [request.URL.host lowercaseString];
+    NSString *path = request.URL.path ? request.URL.path : @"";
+    return [host isEqualToString:@"api.imdbws.com"] &&
+           [path rangeOfString:@"/template/imdb-ios-writable/"].location != NSNotFound &&
+           [path rangeOfString:@"name-auxiliary" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+static BOOL IsNconst(NSString *s) {
+    NSUInteger n = [s length];
+    if (n < 3 || n > 12 || ![s hasPrefix:@"nm"]) return NO;
+    for (NSUInteger i = 2; i < n; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+    return YES;
+}
+
+static NSString *NconstForRequest(NSURLRequest *request) {
+    for (NSString *part in [request.URL.path componentsSeparatedByString:@"/"]) {
+        if (IsNconst(part)) return part;
+    }
+    for (NSString *pair in [request.URL.query componentsSeparatedByString:@"&"]) {
+        if ([pair hasPrefix:@"nconst="] && IsNconst([pair substringFromIndex:7])) {
+            return [pair substringFromIndex:7];
+        }
+    }
+    return nil;
+}
+
+static NSMutableDictionary *gSyntheticTitles = nil;   // synthetic tconst -> real tconst
+static NSMutableDictionary *gPersonCache = nil;       // TMDB person id -> parsed person
+static NSLock *gNameLock = nil;
+
+static void EnsureNameState(void) {
+    if (gNameLock) return;
+    gNameLock = [[NSLock alloc] init];
+    gSyntheticTitles = [[NSMutableDictionary alloc] init];
+    gPersonCache = [[NSMutableDictionary alloc] init];
+}
+
+static id TmdbGetJSON(NSString *pathAndQuery) {
+    NSString *key = APIKey(@"TMDBAPIKey");
+    if (!key) return nil;
+    NSString *sep = ([pathAndQuery rangeOfString:@"?"].location == NSNotFound) ? @"?" : @"&";
+    NSString *u = [NSString stringWithFormat:@"https://api.themoviedb.org/3/%@%@api_key=%@",
+                   pathAndQuery, sep, key];
+    NSData *body = FetchHTTPS([NSURL URLWithString:u], 8.0, NULL, NULL, NULL);
+    return body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL] : nil;
+}
+
+// A synthetic tconst opened from a name page or a list: one /external_ids call,
+// cached for the launch. Returns the id unchanged when it is a real tconst, and
+// nil when TMDB knows no IMDb id for it.
+static NSString *RealTconstFor(NSString *tconst) {
+    NSString *movie = TmdbIdFromSynthetic(tconst, @"tt99");
+    NSString *tv = movie ? nil : TmdbIdFromSynthetic(tconst, @"tt98");
+    if (!movie && !tv) return tconst;
+    EnsureNameState();
+    [gNameLock lock];
+    NSString *hit = [[[gSyntheticTitles objectForKey:tconst] retain] autorelease];
+    [gNameLock unlock];
+    if (hit) return [hit length] ? hit : nil;
+    id root = TmdbGetJSON([NSString stringWithFormat:@"%@/%@/external_ids", (movie ? @"movie" : @"tv"),
+                           (movie ? movie : tv)]);
+    NSString *real = [root isKindOfClass:[NSDictionary class]] ? TmdbString(root, @"imdb_id") : nil;
+    if (![real hasPrefix:@"tt"]) real = nil;
+    // A network failure is not cached; "TMDB has no IMDb id" is.
+    if (root) {
+        [gNameLock lock];
+        [gSyntheticTitles setObject:(real ? real : @"") forKey:tconst];
+        [gNameLock unlock];
+    }
+    return real;
+}
+
+static NSString *TmdbYear(id credit) {
+    NSString *d = TmdbString(credit, @"release_date");
+    if (![d length]) d = TmdbString(credit, @"first_air_date");
+    return ([d length] >= 4) ? [d substringToIndex:4] : @"";
+}
+
+static NSString *TmdbFile(id root, NSString *key) {
+    NSString *f = TmdbString(root, key);
+    if ([f hasPrefix:@"/"]) f = [f substringFromIndex:1];
+    return [f length] ? f : nil;
+}
+
+// One request: /person/<id> with its credits and photos. The parsed answer is
+// what both name routes are built from, so the second route of a page is free.
+static NSDictionary *FetchTmdbPerson(NSString *personId, NSString **errOut) {
+    EnsureNameState();
+    [gNameLock lock];
+    NSDictionary *hit = [[[gPersonCache objectForKey:personId] retain] autorelease];
+    [gNameLock unlock];
+    if (hit) return hit;
+
+    id root = TmdbGetJSON([NSString stringWithFormat:
+                           @"person/%@?append_to_response=combined_credits,images", personId]);
+    if (![root isKindOfClass:[NSDictionary class]] || !TmdbString(root, @"name")) {
+        if (errOut) *errOut = APIKey(@"TMDBAPIKey") ? @"tmdb: no person" : @"no TMDB key";
+        return nil;
+    }
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    [out setObject:personId forKey:@"tmdbId"];
+    [out setObject:TmdbString(root, @"name") forKey:@"name"];
+    for (NSString *k in [NSArray arrayWithObjects:@"biography", @"birthday", @"deathday",
+                         @"place_of_birth", nil]) {
+        NSString *v = TmdbString(root, k);
+        if ([v length]) [out setObject:v forKey:k];
+    }
+    NSString *profile = TmdbFile(root, @"profile_path");
+    if (profile) [out setObject:profile forKey:@"profile"];
+
+    // Photos: the person's portraits.
+    NSMutableArray *photos = [NSMutableArray array];
+    id profiles = [[root objectForKey:@"images"] isKindOfClass:[NSDictionary class]]
+                  ? [[root objectForKey:@"images"] objectForKey:@"profiles"] : nil;
+    if ([profiles isKindOfClass:[NSArray class]]) {
+        for (id im in profiles) {
+            if ([photos count] >= 12) break;
+            NSString *f = TmdbFile(im, @"file_path");
+            if (!f) continue;
+            id w = [im objectForKey:@"width"], h = [im objectForKey:@"height"];
+            NSDictionary *img = TmdbImage(f, [w respondsToSelector:@selector(integerValue)] ? [w integerValue] : 500,
+                                          [h respondsToSelector:@selector(integerValue)] ? [h integerValue] : 750);
+            if (img) [photos addObject:img];
+        }
+    }
+    [out setObject:photos forKey:@"photos"];
+
+    // Known For: acting credits by vote count, one per title, then crew credits
+    // for people who never act (directors). Each title id is synthetic.
+    NSMutableArray *known = [NSMutableArray array];
+    NSMutableArray *banners = [NSMutableArray array];
+    id cc = [root objectForKey:@"combined_credits"];
+    NSMutableArray *credits = [NSMutableArray array];
+    if ([cc isKindOfClass:[NSDictionary class]]) {
+        for (NSString *k in [NSArray arrayWithObjects:@"cast", @"crew", nil]) {
+            id list = [cc objectForKey:k];
+            if ([list isKindOfClass:[NSArray class]]) [credits addObjectsFromArray:list];
+        }
+    }
+    NSArray *sorted = [credits sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+        double va = [[a objectForKey:@"vote_count"] respondsToSelector:@selector(doubleValue)] ? [[a objectForKey:@"vote_count"] doubleValue] : 0;
+        double vb = [[b objectForKey:@"vote_count"] respondsToSelector:@selector(doubleValue)] ? [[b objectForKey:@"vote_count"] doubleValue] : 0;
+        return va > vb ? NSOrderedAscending : (va < vb ? NSOrderedDescending : NSOrderedSame);
+    }];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (id c in sorted) {
+        if ([known count] >= 8) break;
+        if (![c isKindOfClass:[NSDictionary class]]) continue;
+        NSString *kind = TmdbString(c, @"media_type");
+        if (![kind isEqualToString:@"movie"] && ![kind isEqualToString:@"tv"]) continue;
+        NSString *tconst = SyntheticTconst(kind, [c objectForKey:@"id"]);
+        if (![tconst length] || [seen containsObject:tconst]) continue;
+        [seen addObject:tconst];
+        NSString *title = TmdbString(c, @"title");
+        if (![title length]) title = TmdbString(c, @"name");
+        if (![title length]) continue;
+        NSMutableDictionary *t = [NSMutableDictionary dictionary];
+        [t setObject:tconst forKey:@"tconst"];
+        [t setObject:[NSString stringWithFormat:@"/title/%@/", tconst] forKey:@"id"];
+        [t setObject:title forKey:@"title"];
+        [t setObject:TmdbYear(c) forKey:@"year"];
+        [t setObject:([kind isEqualToString:@"tv"] ? @"tv_series" : @"feature") forKey:@"type"];
+        NSString *poster = TmdbFile(c, @"poster_path");
+        if (poster) [t setObject:TmdbImage(poster, 500, 750) forKey:@"image"];
+        NSString *role = TmdbString(c, @"character");
+        if (![role length]) role = TmdbString(c, @"job");
+        [known addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                          t, @"title", (role ? role : @""), @"char", @"", @"attr", nil]];
+        NSString *bd = TmdbFile(c, @"backdrop_path");
+        if (bd && [banners count] < 5) [banners addObject:TmdbImage(bd, 1280, 720)];
+    }
+    [out setObject:known forKey:@"knownFor"];
+    [out setObject:banners forKey:@"banners"];
+
+    [gNameLock lock];
+    [gPersonCache setObject:out forKey:personId];
+    [gNameLock unlock];
+    return out;
+}
+
+// nconst -> TMDB person id: synthetic ids carry it, a real one is looked up once.
+static NSString *PersonIdForNconst(NSString *nconst) {
+    NSString *pid = TmdbIdFromSynthetic(nconst, @"nm99");
+    if (pid) return pid;
+    id root = TmdbGetJSON([NSString stringWithFormat:@"find/%@?external_source=imdb_id", nconst]);
+    id people = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"person_results"] : nil;
+    if (![people isKindOfClass:[NSArray class]] || ![people count]) return nil;
+    id i = [[people objectAtIndex:0] objectForKey:@"id"];
+    return [i respondsToSelector:@selector(stringValue)] ? [i stringValue] : nil;
+}
+
+static NSDictionary *NameImage(NSDictionary *person) {
+    NSString *f = [person objectForKey:@"profile"];
+    return f ? TmdbImage(f, 500, 750) : nil;
+}
+
+// The app half: IMNameMaindetailsAppResponse wraps `responseData` in IMName
+// (`name`, `nconst`, `image`, `known_for` as IMRole {char, attr, title}).
+static NSData *NameAppBody(NSString *nconst, NSDictionary *person) {
+    NSMutableDictionary *r = [NSMutableDictionary dictionary];
+    [r setObject:nconst forKey:@"nconst"];
+    [r setObject:[NSString stringWithFormat:@"/name/%@/", nconst] forKey:@"id"];
+    [r setObject:([person objectForKey:@"name"] ? [person objectForKey:@"name"] : @"") forKey:@"name"];
+    NSDictionary *img = NameImage(person);
+    if (img) [r setObject:img forKey:@"image"];
+    NSString *bio = [person objectForKey:@"biography"];
+    if ([bio length]) [r setObject:bio forKey:@"bio"];
+    NSArray *known = [person objectForKey:@"knownFor"];
+    [r setObject:(known ? known : [NSArray array]) forKey:@"known_for"];
+    [r setObject:[NSArray array] forKey:@"has"];
+    NSDictionary *body = [NSDictionary dictionaryWithObjectsAndKeys:
+                          [NSNumber numberWithLongLong:(long long)time(NULL) + 3600], @"exp",
+                          r, @"data", r, @"resource", nil];
+    return [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+}
+
+// The zulu half reads the whole body: name, image, miniBios[0].text, birthDate
+// and deathDate as yyyy-MM-dd, birthPlace, photos.images, heroImages.
+static NSData *NameAuxBody(NSString *nconst, NSDictionary *person) {
+    NSMutableDictionary *b = [NSMutableDictionary dictionary];
+    [b setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                  [NSNumber numberWithLongLong:(long long)time(NULL)], @"timestamp",
+                  [NSNumber numberWithInt:12], @"serverTimeMs", nil] forKey:@"@jstlMeta"];
+    [b setObject:[NSString stringWithFormat:@"/name/%@/", nconst] forKey:@"id"];
+    [b setObject:nconst forKey:@"nconst"];
+    [b setObject:([person objectForKey:@"name"] ? [person objectForKey:@"name"] : @"") forKey:@"name"];
+    NSDictionary *img = NameImage(person);
+    if (img) [b setObject:img forKey:@"image"];
+    NSString *bio = [person objectForKey:@"biography"];
+    if ([bio length]) {
+        [b setObject:[NSArray arrayWithObject:
+                      [NSDictionary dictionaryWithObjectsAndKeys:bio, @"text", @"TMDB", @"author", nil]]
+              forKey:@"miniBios"];
+    }
+    NSString *v;
+    if ((v = [person objectForKey:@"birthday"])) [b setObject:v forKey:@"birthDate"];
+    if ((v = [person objectForKey:@"deathday"])) [b setObject:v forKey:@"deathDate"];
+    if ((v = [person objectForKey:@"place_of_birth"])) [b setObject:v forKey:@"birthPlace"];
+    NSArray *photos = [person objectForKey:@"photos"];
+    if (!photos) photos = [NSArray array];
+    [b setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                  photos, @"images",
+                  [NSNumber numberWithUnsignedInteger:[photos count]], @"totalImageCount", nil]
+          forKey:@"photos"];
+    NSArray *banners = [person objectForKey:@"banners"];
+    [b setObject:(banners ? banners : [NSArray array]) forKey:@"heroImages"];
+    return [NSJSONSerialization dataWithJSONObject:b options:0 error:NULL];
+}
+
 @interface IMDBProtocolResult : NSObject
 {
     NSData *body;
@@ -3279,6 +3658,7 @@ static NSArray *DeliveryModes(void) {
 - (void)runImage:(NSURLRequest *)request;
 - (void)runLiveSuggests:(NSURLRequest *)request;
 - (void)runTitleRoute:(NSURLRequest *)request;
+- (void)runNameRoute:(NSURLRequest *)request;
 - (void)runHomepage:(NSURLRequest *)request;
 - (void)queueHomeRefresh;
 - (void)runHomeRefresh;
@@ -3435,6 +3815,12 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     // network on a cold install just like the title routes do.
     if (IsComingSoonRequest(request)) {
         [self scheduleWork:@selector(runComingSoon:) withRequest:request];
+        return;
+    }
+
+    // Name pages: answered from TMDB on the fetch queue.
+    if (IsNameAppRequest(request) || IsNameAuxRequest(request)) {
+        [self scheduleWork:@selector(runNameRoute:) withRequest:request];
         return;
     }
 
@@ -3708,6 +4094,45 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
 // asked for, not the fixture's. One live suggestion request per new tconst; the
 // answer is cached, so the second route of the same page is free and a title
 // already seen in search costs no request at all.
+- (void)runNameRoute:(NSURLRequest *)request {
+    NSString *nconst = NconstForRequest(request);
+    NSString *err = nil;
+    NSString *pid = nconst ? PersonIdForNconst(nconst) : nil;
+    NSDictionary *person = pid ? FetchTmdbPerson(pid, &err) : nil;
+    NSData *body = nil;
+    NSInteger status = 200;
+    NSString *route = IsNameAuxRequest(request) ? @"name-auxiliary" : @"name-maindetails";
+    @try {
+        if (person) {
+            body = IsNameAuxRequest(request) ? NameAuxBody(nconst, person) : NameAppBody(nconst, person);
+        }
+    } @catch (NSException *e) {
+        LogException(@"nameServe", e);
+        body = nil;
+    }
+    if (!body) {
+        status = 404;
+        body = JSONErrorBody(err ? err : @"IMDb revival: name not found");
+    }
+    NSMutableDictionary *extra = [NSMutableDictionary dictionary];
+    [extra setObject:route forKey:@"route"];
+    [extra setObject:[NSNumber numberWithInteger:status] forKey:@"served_status"];
+    [extra setObject:[NSNumber numberWithUnsignedInteger:[body length]] forKey:@"served_bytes"];
+    if (nconst) [extra setObject:nconst forKey:@"nconst"];
+    if (pid) [extra setObject:pid forKey:@"tmdb_person"];
+    if (person) {
+        [extra setObject:[person objectForKey:@"name"] forKey:@"name"];
+        [extra setObject:[NSNumber numberWithUnsignedInteger:[[person objectForKey:@"knownFor"] count]] forKey:@"known_for"];
+        [extra setObject:[NSNumber numberWithUnsignedInteger:[[person objectForKey:@"photos"] count]] forKey:@"photos"];
+        [extra setObject:[NSNumber numberWithUnsignedInteger:[[person objectForKey:@"biography"] length]] forKey:@"bio_len"];
+    }
+    if (err) [extra setObject:err forKey:@"error"];
+    ProbeLogRequest(request, @"serve", extra);
+    [self postResult:[[[IMDBProtocolResult alloc] initWithBody:body
+                                                          ctype:@"application/json"
+                                                         status:status] autorelease]];
+}
+
 - (void)runTitleRoute:(NSURLRequest *)request {
     ProbeLogRequest(request, @"stage", [NSDictionary dictionaryWithObject:@"begin" forKey:@"stage"]);
     NSString *tconst = TconstForRequest(request);
@@ -3718,7 +4143,16 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
 
     NSInteger liveStatus = 0;
     NSString *liveErr = nil;
-    NSDictionary *info = tconst ? FetchTitleInfo(tconst, &liveStatus, &liveErr) : nil;
+    // A title opened from a name page carries a synthetic id (tt99/tt98 + TMDB
+    // id). Resolve it once; the page is still answered under the id it asked for.
+    NSString *asked = tconst;
+    NSString *real = tconst ? RealTconstFor(tconst) : nil;
+    NSDictionary *info = real ? FetchTitleInfo(real, &liveStatus, &liveErr) : nil;
+    if (info && real && ![real isEqualToString:asked]) {
+        NSMutableDictionary *m = [[info mutableCopy] autorelease];
+        [m setObject:asked forKey:@"tconst"];
+        info = m;
+    }
     if (tconst) SetLastTitleTconst(tconst);
     // An empty string here means the page is answered for its tconst alone —
     // never for the archived film.
