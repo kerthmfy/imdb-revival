@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.52-viewers"
+#define kBuildTag @"4.53-viewerimages"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -1796,6 +1796,10 @@ static NSString *StripSizingSuffix(NSString *file) {
 // at once on a 512 MB iPad 2 is a jetsam. Ask the origin for that width.
 static NSInteger RequestedImageWidth(NSString *path) {
     NSRange sx = [path rangeOfString:@"._SX"];
+    // The photo viewer asks by longest side (`._SL768`), others by `_SY`/`_UX`.
+    for (NSString *tok in [NSArray arrayWithObjects:@"._SL", @"._UX", @"._SY", nil]) {
+        if (sx.location == NSNotFound) sx = [path rangeOfString:tok];
+    }
     if (sx.location == NSNotFound) return 0;
     NSString *tail = [path substringFromIndex:sx.location + 4];
     NSInteger w = [tail integerValue];
@@ -1811,11 +1815,19 @@ static NSURL *LiveImageURL(NSURLRequest *request) {
     // Headshots come from TMDB and are parked under /images/tmdb/ on this host.
     if ([path hasPrefix:@"/images/tmdb/"]) {
         NSString *file = [path substringFromIndex:[@"/images/tmdb/" length]];
-        file = StripSizingSuffix(file);
+        // TMDB file names never contain "._", so everything from there on is the
+        // app's sizing suffix (`._SX185_CR…`, `._SL768`), whichever kind it is.
+        NSRange cut = [file rangeOfString:@"._"];
+        if (cut.location != NSNotFound) {
+            NSString *ext = [file pathExtension];
+            if (![ext length] || [ext length] > 5) ext = @"jpg";
+            file = [[file substringToIndex:cut.location] stringByAppendingFormat:@".%@", ext];
+        }
         // A row wants a small file; the hero band is full width and would be a
         // blur at w185, so wide requests get TMDB's largest standard bucket.
         NSString *bucket = @"w185";
         if (wantWidth > 0 && wantWidth <= 92) bucket = @"w92";
+        else if (wantWidth > 800) bucket = @"w1280";
         else if (wantWidth > 300) bucket = @"w780";
         return [NSURL URLWithString:[NSString stringWithFormat:
                                      @"https://image.tmdb.org/t/p/%@/%@", bucket, file]];
@@ -2289,7 +2301,7 @@ static BOOL InsertKnownForRow(id node) {
     NSMutableArray *items = (NSMutableArray *)node;
     for (NSUInteger i = 0; i < [items count]; i++) {
         id it = [items objectAtIndex:i];
-        if ([it isKindOfClass:[NSDictionary class]] && [[it objectForKey:@"name"] isEqual:@"phtos"]) {
+        if ([it isKindOfClass:[NSDictionary class]] && [[it objectForKey:@"name"] isEqual:@"vtls"]) {
             NSDictionary *kf = [NSDictionary dictionaryWithObjectsAndKeys:
                                 @"widget", @"type", @"IMNamePageKnownForWidget", @"class", @"knwn", @"name",
                                 [NSNumber numberWithInt:240], @"heightMin",
@@ -2307,10 +2319,13 @@ static BOOL InsertKnownForRow(id node) {
 //  - "More to Explore" (View on IMDb, Amazon shopping app) on title and name
 //    pages: both open services this device cannot use;
 //  - sidebar Showtimes (no showtimes source) and Notifications (push is gone);
-//  - `showOnlyInOrientation` on More Like This, which hid it in landscape.
+//  - "More Like This", which duplicates the cast view's "You Might Also Like";
+//  - `showOnlyInOrientation`, which hid widgets in landscape.
 static void PruneDeadLayout(id data) {
     if (![data isKindOfClass:[NSMutableDictionary class]]) return;
-    NSSet *deadHeaders = [NSSet setWithObjects:@"More to Explore", nil];
+    // "More Like This" repeats the cast view's built-in "You Might Also Like"
+    // (both read `similarities`), so only the built-in one is kept.
+    NSSet *deadHeaders = [NSSet setWithObjects:@"More to Explore", @"More Like This", nil];
     NSSet *deadSidebar = [NSSet setWithObjects:@"mr_1_inth", @"mr_2_inth", @"mr_5_not", @"yls_7_ntfy", nil];
     for (NSString *page in [NSArray arrayWithObjects:@"title_page", @"name_page", nil]) {
         id sections = [[data objectForKey:page] isKindOfClass:[NSDictionary class]]
@@ -2324,7 +2339,8 @@ static void PruneDeadLayout(id data) {
         [(NSMutableArray *)sections removeObjectsAtIndexes:drop];
         StripOrientationGate(sections);
         // The app ships IMNamePageKnownForWidget (a poster row of `knownFor`)
-        // but the archived name layout never places it. Put it after Photos.
+        // but the archived name layout never places it. Put it in the column
+        // beside the portrait, under the vitals, where the page was empty.
         if ([page isEqualToString:@"name_page"]) InsertKnownForRow(sections);
     }
     id sidebar = [data objectForKey:@"side_bar"];
@@ -3848,10 +3864,19 @@ static NSData *MovieGenreBody(NSURLRequest *request, NSString **errOut) {
         return nil;
     }
     // "Top N in <genre>": well-known films by rating, not this week's popularity.
-    id root = TmdbGetJSON([NSString stringWithFormat:
-                           @"discover/movie?with_genres=%@&sort_by=vote_average.desc&vote_count.gte=3000", gid]);
-    id results = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"results"] : nil;
-    if (![results isKindOfClass:[NSArray class]]) {
+    // The app titles the screen "Top 50" while it loads, so fill 50: three
+    // TMDB pages of 20, cut to 50.
+    NSMutableArray *results = [NSMutableArray array];
+    for (int pg = 1; pg <= 3; pg++) {
+        id root = TmdbGetJSON([NSString stringWithFormat:
+                               @"discover/movie?with_genres=%@&sort_by=vote_average.desc&vote_count.gte=2000&page=%d",
+                               gid, pg]);
+        id page = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"results"] : nil;
+        if (![page isKindOfClass:[NSArray class]] || ![page count]) break;
+        [results addObjectsFromArray:page];
+    }
+    if ([results count] > 50) [results removeObjectsInRange:NSMakeRange(50, [results count] - 50)];
+    if (![results count]) {
         if (errOut) *errOut = @"moviegenre: TMDB discover failed";
         return nil;
     }
