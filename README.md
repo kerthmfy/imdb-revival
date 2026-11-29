@@ -453,6 +453,28 @@ kept only as a diagnostic for measuring what the device itself can handshake wit
 Both the Mac and the iPad are on DHCP here — re-check `ipconfig getifaddr en0` before wiring the
 device, since the shim host address has already moved once.
 
+### 4.44 — `responseData` reads `resource`, and that is why the Overview was empty
+
+4.41 got the synopsis into the payload and the section stayed blank, so the probe went on the widget
+(`4.42-plotprobe`). Two measurements settled it:
+
+1. **No probe line fired at all.** `IMTitlePagePlotSummaryWidget`'s `shouldShowWidgetWithData:widgetArgs:`,
+   `textBlockForData:widgetArgs:` and `plotToShowForData:widgetArgs:` are **class** methods, and the
+   gate is the class method: when it says NO, no instance exists, `setWidgetData:` never runs, and the
+   section stays empty with its header — what the screen showed.
+2. **`IMDataWrapper -keyForDataDictionaryInResponse` returns the literal `"resource"`** (imp
+   `0x2a9ed9`, a constant-string return). So `responseData` — which every title getter reads — is
+   `rawData[@"resource"]`, not `rawData[@"data"]`. Every body served so far kept the title data under
+   `data`, so `plotOutline` (`responseData[plot][outline]`) and `bestPlot`
+   (`responseData[best_plot][outline|summary]`) both resolved to nil while the data sat one key away.
+
+Both bodies now carry the same dictionary under **both** `data` and `resource`, in `ServeRoute`'s
+template branch (title-auxiliary) and its generic branch (maindetails). The plot-widget hook stays:
+it logs `shouldShow` (`data_class`, `result`, `has_text`) and keeps the section when the data holds
+plot text, so a gate that still says no shows up in the log instead of on a blank screen.
+
+Build `4.44-plotsource`. Not yet confirmed on the glass.
+
 ### 4.41 — the Overview text, and a wide still at the top of a title page
 
 The title page drew cast and headshots but its **Overview** section was empty. The plot text is

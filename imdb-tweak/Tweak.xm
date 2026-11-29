@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"4.42-plotprobe"
+#define kBuildTag @"4.44-plotsource"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -2160,6 +2160,8 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
             if ([name isEqualToString:@"title-auxiliary.json"] && titleInfo) {
                 if ([jdata isKindOfClass:[NSMutableDictionary class]]) {
                     ApplyTitleInfoToTitleData((NSMutableDictionary *)jdata, titleInfo);
+                    // Same reason as maindetails: responseData reads `resource`.
+                    [hd setObject:jdata forKey:@"resource"];
                 }
                 NSMutableDictionary *widgets = TitleWidgetsFromInfo(titleInfo);
                 [hd setObject:widgets forKey:@"widgets"];
@@ -2192,6 +2194,12 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
         }
         if (titleInfo && [data isKindOfClass:[NSMutableDictionary class]]) {
             ApplyTitleInfoToTitleData((NSMutableDictionary *)data, titleInfo);
+            // `responseData` — what the title widgets actually read — is
+            // `rawData[[self keyForDataDictionaryInResponse]]`, and the binary's
+            // answer for that key is the literal "resource", not "data". The
+            // envelope keeps both: same dictionary under both names, so a getter
+            // finds the synopsis whichever key it asks for.
+            [d setObject:data forKey:@"resource"];
         }
         NSData *out = [NSJSONSerialization dataWithJSONObject:d options:0 error:NULL];
         if (out) {
@@ -4247,7 +4255,59 @@ static void InstallDataWrapperAccessorHooks(void) {
 // is one of three things — a dict where a model was expected, a model whose
 // fields are empty, or a widget that never gets data or is hidden. Log all three
 // so the next build is aimed rather than guessed.
+// Does this data object hold any plot text under either name the model uses?
+// `plotOutline` is a string, `bestPlot` is normally a dictionary; a raw widget
+// dictionary carries the text under `plot`.
+static BOOL PlotWidgetHasText(id data) {
+    if (!data) return NO;
+    NSArray *sels = [NSArray arrayWithObjects:@"plotOutline", @"bestPlot", nil];
+    for (NSString *name in sels) {
+        SEL s = NSSelectorFromString(name);
+        if (![data respondsToSelector:s]) continue;
+        id v = [data performSelector:s];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return YES;
+        if ([v isKindOfClass:[NSDictionary class]]) {
+            id o = [(NSDictionary *)v objectForKey:@"outline"];
+            if (![o isKindOfClass:[NSString class]]) o = [(NSDictionary *)v objectForKey:@"summary"];
+            if ([o isKindOfClass:[NSString class]] && [o length]) return YES;
+        }
+    }
+    if ([data isKindOfClass:[NSDictionary class]]) {
+        id p = [(NSDictionary *)data objectForKey:@"plot"];
+        if (![p isKindOfClass:[NSString class]]) p = [(NSDictionary *)data objectForKey:@"outline"];
+        if ([p isKindOfClass:[NSString class]] && [p length]) return YES;
+    }
+    return NO;
+}
+
 %hook IMTitlePagePlotSummaryWidget
+
+// The gate is a CLASS method (`+shouldShowWidgetWithData:widgetArgs:`), and it is
+// what decides whether an instance is ever created: with it returning NO there is
+// no `setWidgetData:`, no text block, and an empty section with a header — which
+// is exactly what the screen showed while every payload carried the synopsis. It
+// reads `bestPlot`, `tagline`, `plotOutline` and `hasMorePlot` off the data
+// object; when that object is not the maindetails model, the sends raise and the
+// section is dropped. Log the verdict and keep the section when text is there.
++ (BOOL)shouldShowWidgetWithData:(id)data widgetArgs:(id)args {
+    BOOL r = NO;
+    @try {
+        r = %orig;
+    } @catch (NSException *e) {
+        LogException(@"plotShouldShow", e);
+        r = NO;
+    }
+    BOOL has = PlotWidgetHasText(data);
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+               @"plotwidget", @"event", @"shouldShow", @"where",
+               ProbeISO8601(), @"ts",
+               [NSNumber numberWithInt:(int)getpid()], @"pid",
+               (data ? NSStringFromClass([data class]) : @"nil"), @"data_class",
+               [NSNumber numberWithBool:r], @"result",
+               [NSNumber numberWithBool:has], @"has_text", nil]);
+    if (has && !r) return YES;
+    return r;
+}
 
 - (void)setWidgetData:(id)data {
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
@@ -4278,17 +4338,7 @@ static void InstallDataWrapperAccessorHooks(void) {
     %orig;
 }
 
-- (BOOL)shouldShowWidgetWithData:(id)data widgetArgs:(id)args {
-    BOOL r = %orig;
-    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
-               @"plotwidget", @"event", @"shouldShow", @"where",
-               ProbeISO8601(), @"ts",
-               [NSNumber numberWithInt:(int)getpid()], @"pid",
-               [NSNumber numberWithBool:r], @"result", nil]);
-    return r;
-}
-
-- (id)plotToShowForData:(id)data widgetArgs:(id)args {
++ (id)plotToShowForData:(id)data widgetArgs:(id)args {
     id v = %orig;
     NSMutableDictionary *d = [NSMutableDictionary dictionaryWithObjectsAndKeys:
                               @"plotwidget", @"event", @"plotToShow", @"where",
