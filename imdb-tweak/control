@@ -1,6 +1,6 @@
 Package: com.kerth.imdbrevival
 Name: IMDb Revival
-Version: 1.4.1
+Version: 1.5.0
 Architecture: iphoneos-arm
 Description: Brings the IMDb 3.4.2 app back to life on iOS 6: home screen, title and actor pages, photos, filmography, genres and charts, answered from TMDB and OMDb. Needs your own free OMDb and TMDB API keys (Settings > IMDb Revival). Uses the TMDB API but is not endorsed or certified by TMDB.
 Maintainer: kerthfyadao
