@@ -1195,12 +1195,40 @@ static NSDictionary *RatingEntry(NSString *tconst) {
     }
 }
 
+// An import changes hundreds of entries; writing a 400 KB plist after each
+// one took minutes on an iPhone 4S. Between BeginStoreBatch and
+// EndStoreBatch the stores are changed in memory and written once at the end.
+// Guarded by the same lock as the stores.
+static int gStoreBatch = 0;
+static BOOL gRatingsDirty = NO, gWatchlistDirty = NO;
+static NSString *WatchlistPath(void);
+static NSMutableDictionary *WatchlistLocked(void);
+
+static void SaveRatingsLocked(void) {
+    if (gStoreBatch) gRatingsDirty = YES;
+    else [RatingsLocked() writeToFile:RatingsPath() atomically:YES];
+}
+
+static void BeginStoreBatch(void) {
+    @synchronized([NSFileManager class]) { gStoreBatch++; }
+}
+
+static void EndStoreBatch(void) {
+    @synchronized([NSFileManager class]) {
+        if (gStoreBatch > 0) gStoreBatch--;
+        if (gStoreBatch) return;
+        if (gRatingsDirty) [RatingsLocked() writeToFile:RatingsPath() atomically:YES];
+        if (gWatchlistDirty) [WatchlistLocked() writeToFile:WatchlistPath() atomically:YES];
+        gRatingsDirty = gWatchlistDirty = NO;
+    }
+}
+
 static void SetRatingEntry(NSString *tconst, NSDictionary *entry) {
     if (![tconst length]) return;
     @synchronized([NSFileManager class]) {
         if (entry) [RatingsLocked() setObject:entry forKey:tconst];
         else [RatingsLocked() removeObjectForKey:tconst];
-        [RatingsLocked() writeToFile:RatingsPath() atomically:YES];
+        SaveRatingsLocked();
     }
 }
 
@@ -1247,7 +1275,8 @@ static void SetWatchlistEntry(NSString *tconst, NSDictionary *entry) {
         if (entry) [items setObject:entry forKey:tconst];
         else [items removeObjectForKey:tconst];
         [WatchlistLocked() setObject:[NSNumber numberWithDouble:[[NSDate date] timeIntervalSince1970]] forKey:@"modified"];
-        [WatchlistLocked() writeToFile:WatchlistPath() atomically:YES];
+        if (gStoreBatch) gWatchlistDirty = YES;
+        else [WatchlistLocked() writeToFile:WatchlistPath() atomically:YES];
     }
 }
 
@@ -2149,6 +2178,16 @@ static NSURL *LiveImageURL(NSURLRequest *request) {
     NSInteger wantWidth = RequestedImageWidth(rawPath);
     NSString *path = rawPath;
     NSString *query = request.URL.query;
+    // Simkl posters (list imports): /images/simkl/<dir>/<id>[._SX…].jpg ->
+    // simkl.in/posters/<dir>/<id>_m.jpg, or the small _ca file for a thumbnail.
+    if ([path hasPrefix:@"/images/simkl/"]) {
+        NSString *file = [path substringFromIndex:[@"/images/simkl/" length]];
+        NSRange cut = [file rangeOfString:@"._"];
+        if (cut.location != NSNotFound) file = [file substringToIndex:cut.location];
+        if ([file hasSuffix:@".jpg"]) file = [file substringToIndex:[file length] - 4];
+        NSString *size = (wantWidth > 0 && wantWidth <= 100) ? @"_ca" : @"_m";
+        return [NSURL URLWithString:[NSString stringWithFormat:@"https://simkl.in/posters/%@%@.jpg", file, size]];
+    }
     // Headshots come from TMDB and are parked under /images/tmdb/ on this host.
     if ([path hasPrefix:@"/images/tmdb/"]) {
         NSString *file = [path substringFromIndex:[@"/images/tmdb/" length]];
@@ -5027,10 +5066,12 @@ static NSData *ListItemBody(NSURLRequest *request, NSString **errOut) {
     return [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
 }
 
-static NSData *ListBody(NSURLRequest *request, NSString *listName, NSString *label, NSArray *all);
+static NSData *ListBody(NSURLRequest *request, NSString *listName, NSString *label, NSArray *all,
+                       NSTimeInterval modified);
 
 static NSData *CheckinsBody(NSURLRequest *request) {
-    return ListBody(request, @"list-checkins", @"Your Check-Ins", AllCheckins());
+    // Rebuilt from Simkl at each sync, so it is always reported as changed.
+    return ListBody(request, @"list-checkins", @"Your Check-Ins", AllCheckins(), [[NSDate date] timeIntervalSince1970]);
 }
 
 // GET /lists/<uconst>/list-watchlist (the iPhone), newest first.
@@ -5038,11 +5079,15 @@ static NSData *WatchlistListBody(NSURLRequest *request) {
     NSArray *all = [AllWatchlistEntries() sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [(NSNumber *)[b objectForKey:@"added"] compare:(NSNumber *)[a objectForKey:@"added"]];
     }];
-    return ListBody(request, @"list-watchlist", @"Your Watchlist", all);
+    return ListBody(request, @"list-watchlist", @"Your Watchlist", all, WatchlistModified());
 }
 
-// A user list as IMListAppResponse, from entries newest first.
-static NSData *ListBody(NSURLRequest *request, NSString *listName, NSString *label, NSArray *all) {
+// A user list as IMListAppResponse, from entries newest first. `modified` is
+// when the list last changed: the app keeps its imported copy while this is
+// not newer, so it has to move with every change, including older titles
+// arriving in an import.
+static NSData *ListBody(NSURLRequest *request, NSString *listName, NSString *label, NSArray *all,
+                       NSTimeInterval modified) {
     NSString *u = WatchlistUconst(request);
     // The whole list (at most 200) in the first page. The list screen asks
     // for its next page again and again and appends each answer, so any page
@@ -5054,11 +5099,10 @@ static NSData *ListBody(NSURLRequest *request, NSString *listName, NSString *lab
         NSDictionary *it = ListItemDict(e);
         if (it) [items addObject:it];
     }
-    NSTimeInterval newest = [all count] ? [[[all objectAtIndex:0] objectForKey:@"added"] doubleValue] : 0;
     return AppEnvelopeTTL([NSDictionary dictionaryWithObjectsAndKeys:
                            [NSString stringWithFormat:@"/lists/%@/%@", u, listName], @"id",
                            label, @"name", @"private", @"visibility", @"title", @"subject",
-                           AppISODate(newest > 0 ? newest : [[NSDate date] timeIntervalSince1970]), @"modified",
+                           AppISODate(modified > 0 ? modified : [[NSDate date] timeIntervalSince1970]), @"modified",
                            [NSNumber numberWithUnsignedInteger:[all count]], @"total",
                            [NSNumber numberWithInteger:start], @"start",
                            [NSNumber numberWithInteger:limit], @"limit",
@@ -5948,8 +5992,19 @@ static dispatch_queue_t SimklQueue(void) {
     return q;
 }
 
+// The app's own Simkl Client ID ("IMDb Revival", a device-flow OAuth 2.0
+// app). It names the app, not an account, and needs no secret; each user
+// still signs in to their own Simkl account, and Simkl counts requests per
+// user. Settings > Simkl Client ID overrides it with the user's own app.
+static NSString * const kSimklDefaultClientID = @"6cd1460dad4f4cfc8e7c91ff70b3b95a3ebf94baa187300648e69aae5cc81224";
+
+static NSString *SimklClientID(void) {
+    NSString *own = APIKey(@"SimklClientID");
+    return [own length] ? own : kSimklDefaultClientID;
+}
+
 static BOOL SimklOn(void) {
-    return [[APIKey(@"SyncService") lowercaseString] isEqualToString:@"simkl"] && [APIKey(@"SimklClientID") length];
+    return [[APIKey(@"SyncService") lowercaseString] isEqualToString:@"simkl"];
 }
 
 static NSString *SimklStatePath(void) {
@@ -5986,7 +6041,7 @@ static NSData *FormBody(NSDictionary *fields) {
 // or nil; *statusOut is 0 when there was no answer at all.
 static id SimklSend(NSString *method, NSString *path, BOOL apiParams, NSData *body, NSString *ctype,
                     NSString *bearer, NSInteger *statusOut) {
-    NSString *cid = APIKey(@"SimklClientID");
+    NSString *cid = SimklClientID();
     NSString *url = [kSimklAPI stringByAppendingString:path];
     if (apiParams) {
         url = [url stringByAppendingFormat:@"%@client_id=%@&app-name=%@&app-version=%@",
@@ -6042,7 +6097,7 @@ static BOOL SimklRefresh(void) {
     if (![refresh length]) return NO;
     NSInteger status = 0;
     id r = SimklToken([NSDictionary dictionaryWithObjectsAndKeys:@"refresh_token", @"grant_type",
-                       APIKey(@"SimklClientID"), @"client_id", refresh, @"refresh_token", nil], &status);
+                       SimklClientID(), @"client_id", refresh, @"refresh_token", nil], &status);
     if (status == 200 && SimklStoreToken(r)) return YES;
     if (status == 400 || status == 401) {
         [SimklState() removeObjectForKey:@"access"];
@@ -6132,7 +6187,7 @@ static void SimklSignIn(void) {
     if (gSimklSigningIn || !SimklOn() || [[SimklState() objectForKey:@"refresh"] length]) return;
     gSimklSigningIn = YES;
     gSimklCancel = NO;
-    NSString *cid = APIKey(@"SimklClientID");
+    NSString *cid = SimklClientID();
     NSInteger status = 0;
     id r = SimklSend(@"POST", @"/oauth2/device", NO,
                      FormBody([NSDictionary dictionaryWithObjectsAndKeys:cid, @"client_id",
@@ -6259,6 +6314,26 @@ static NSString *SimklString(id v) {
     return nil;
 }
 
+// A store entry from what Simkl sends with every list item (title, year,
+// poster), so an import needs no lookup per title; the title page fills in
+// the rest when it is opened. The poster goes through the /images/simkl/ relay.
+static NSMutableDictionary *SimklMediaEntry(id m, BOOL movie, NSString *tconst) {
+    NSMutableDictionary *e = [NSMutableDictionary dictionary];
+    [e setObject:tconst forKey:@"tconst"];
+    if (![m isKindOfClass:[NSDictionary class]]) m = nil;
+    if (SimklString([m objectForKey:@"title"])) [e setObject:SimklString([m objectForKey:@"title"]) forKey:@"title"];
+    if (SimklString([m objectForKey:@"year"])) [e setObject:SimklString([m objectForKey:@"year"]) forKey:@"year"];
+    [e setObject:(movie ? @"feature" : @"tv_series") forKey:@"type"];
+    NSString *poster = SimklString([m objectForKey:@"poster"]);
+    if ([poster length]) {
+        [e setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                      [NSString stringWithFormat:@"http://ia.media-imdb.com/images/simkl/%@.jpg", poster], @"url",
+                      [NSNumber numberWithInt:340], @"width", [NSNumber numberWithInt:500], @"height", nil]
+              forKey:@"image"];
+    }
+    return e;
+}
+
 // The app keeps its own copies of answers in Library/Caches/URLCache (one file
 // per request, reused until the body's `exp`), and a title page there has your
 // rating baked in. Removing the copies that mention a changed title makes its
@@ -6287,8 +6362,9 @@ static void ForgetCachedPages(NSSet *tconsts) {
 
 // Pulls every Simkl rating when /sync/activities says ratings changed, and
 // mirrors them into the store. A newer rating made in the app wins. A title
-// rated on Simkl and new to the store costs one TMDB lookup; at most 100 a
-// launch, newest first, the rest follow next time. Ratings removed on Simkl leave the store.
+// rated on Simkl and new to the store is built from Simkl's own title, year
+// and poster (SimklMediaEntry), so a whole library arrives in one launch.
+// Ratings removed on Simkl leave the store.
 static void SimklPull(NSDictionary *act) {
     NSInteger status = 0;
     NSMutableArray *stamps = [NSMutableArray array];
@@ -6378,28 +6454,10 @@ static void SimklPull(NSDictionary *act) {
         }
     }
 
-    BOOL complete = [fresh count] <= 100;
-    NSUInteger lookups = 0;
+    BOOL complete = YES;
     for (NSDictionary *f in fresh) {
-        if (lookups++ >= 100) break;
-        NSString *tconst = [f objectForKey:@"tconst"], *tmdb = [f objectForKey:@"tmdb"];
-        NSDictionary *m = [f objectForKey:@"media"];
-        BOOL movie = [[f objectForKey:@"movie"] boolValue];
-        NSMutableDictionary *e = nil;
-        if (tmdb) {
-            NSDictionary *t = AppTitleFromTmdb(TmdbGetJSON([NSString stringWithFormat:@"%@/%@",
-                                                            (movie ? @"movie" : @"tv"), tmdb]),
-                                               (movie ? @"movie" : @"tv"));
-            if (t) e = [NSMutableDictionary dictionaryWithDictionary:t];
-        } else {
-            e = RatingEntryForTitle(tconst);
-        }
-        if (!e) {
-            e = [NSMutableDictionary dictionary];
-            if (SimklString([m objectForKey:@"title"])) [e setObject:SimklString([m objectForKey:@"title"]) forKey:@"title"];
-            if (SimklString([m objectForKey:@"year"])) [e setObject:SimklString([m objectForKey:@"year"]) forKey:@"year"];
-            [e setObject:(movie ? @"feature" : @"tv_series") forKey:@"type"];
-        }
+        NSString *tconst = [f objectForKey:@"tconst"];
+        NSMutableDictionary *e = SimklMediaEntry([f objectForKey:@"media"], [[f objectForKey:@"movie"] boolValue], tconst);
         [e setObject:tconst forKey:@"tconst"];
         [e setObject:[f objectForKey:@"rating"] forKey:@"user_rating"];
         if ([f objectForKey:@"date"]) [e setObject:[f objectForKey:@"date"] forKey:@"rating_date"];
@@ -6550,8 +6608,8 @@ static void SimklWatchlistPush(void) {
 }
 
 // Mirrors Simkl's Plan to Watch into the watchlist when /sync/activities says
-// a list changed. Titles new to the device cost one lookup each (at most 300
-// a launch, newest first); titles gone from Plan to Watch on Simkl (removed,
+// a list changed. Titles new to the device are built from Simkl's data
+// (SimklMediaEntry); titles gone from Plan to Watch on Simkl (removed,
 // watched) leave the watchlist. Titles added here before connecting go up once.
 static void SimklWatchlistPull(NSDictionary *act) {
     NSMutableDictionary *st = SimklState();
@@ -6611,31 +6669,12 @@ static void SimklWatchlistPull(NSDictionary *act) {
     }];
     if ([fresh count] && changed) RefreshAppWatchlist();   // removals show before the slow part
 
-    BOOL complete = [fresh count] <= 300;
-    NSUInteger lookups = 0;
+    BOOL complete = YES;
     for (NSString *t in fresh) {
-        if (lookups++ >= 300) break;
         NSDictionary *p = [ptw objectForKey:t];
-        BOOL movie = [[p objectForKey:@"movie"] boolValue];
-        NSString *tmdb = [p objectForKey:@"tmdb"];
-        NSDictionary *m = [p objectForKey:@"media"];
-        NSMutableDictionary *e = nil;
         NSDictionary *rated = RatingEntry(t);
-        if (rated) e = [NSMutableDictionary dictionaryWithDictionary:rated];
-        else if (tmdb) {
-            NSDictionary *x = AppTitleFromTmdb(TmdbGetJSON([NSString stringWithFormat:@"%@/%@",
-                                                            (movie ? @"movie" : @"tv"), tmdb]),
-                                               (movie ? @"movie" : @"tv"));
-            if (x) e = [NSMutableDictionary dictionaryWithDictionary:x];
-        } else {
-            e = RatingEntryForTitle(t);
-        }
-        if (!e) {
-            e = [NSMutableDictionary dictionary];
-            if (SimklString([m objectForKey:@"title"])) [e setObject:SimklString([m objectForKey:@"title"]) forKey:@"title"];
-            if (SimklString([m objectForKey:@"year"])) [e setObject:SimklString([m objectForKey:@"year"]) forKey:@"year"];
-            [e setObject:(movie ? @"feature" : @"tv_series") forKey:@"type"];
-        }
+        NSMutableDictionary *e = rated ? [NSMutableDictionary dictionaryWithDictionary:rated]
+                                       : SimklMediaEntry([p objectForKey:@"media"], [[p objectForKey:@"movie"] boolValue], t);
         [e removeObjectsForKeys:[NSArray arrayWithObjects:@"user_rating", @"rating_date", nil]];
         [e setObject:t forKey:@"tconst"];
         NSTimeInterval added = SimklEpoch([p objectForKey:@"added"]);
@@ -6779,7 +6818,6 @@ static void SimklHistoryPull(NSDictionary *act) {
         if ([e objectForKey:@"tconst"] && ![known objectForKey:[e objectForKey:@"tconst"]])
             [known setObject:e forKey:[e objectForKey:@"tconst"]];
     }
-    NSUInteger lookups = 0;
     for (NSDictionary *w in watched) {
         if ([out count] >= 100) break;
         NSDictionary *item = [w objectForKey:@"item"];
@@ -6796,24 +6834,8 @@ static void SimklHistoryPull(NSDictionary *act) {
         NSDictionary *base = [known objectForKey:tconst];
         if (!base) base = RatingEntry(tconst);
         if (!base) base = WatchlistEntry(tconst);
-        NSMutableDictionary *e = base ? [NSMutableDictionary dictionaryWithDictionary:base] : nil;
-        if (!e && lookups < 60) {
-            lookups++;
-            if (tmdb) {
-                NSDictionary *x = AppTitleFromTmdb(TmdbGetJSON([NSString stringWithFormat:@"%@/%@",
-                                                                (movie ? @"movie" : @"tv"), tmdb]),
-                                                   (movie ? @"movie" : @"tv"));
-                if (x) e = [NSMutableDictionary dictionaryWithDictionary:x];
-            } else {
-                e = RatingEntryForTitle(tconst);
-            }
-        }
-        if (!e) {
-            e = [NSMutableDictionary dictionary];
-            if (SimklString([m objectForKey:@"title"])) [e setObject:SimklString([m objectForKey:@"title"]) forKey:@"title"];
-            if (SimklString([m objectForKey:@"year"])) [e setObject:SimklString([m objectForKey:@"year"]) forKey:@"year"];
-            [e setObject:(movie ? @"feature" : @"tv_series") forKey:@"type"];
-        }
+        NSMutableDictionary *e = base ? [NSMutableDictionary dictionaryWithDictionary:base]
+                                      : SimklMediaEntry(m, movie, tconst);
         [e removeObjectsForKeys:[NSArray arrayWithObjects:@"user_rating", @"rating_date", @"source", @"episode", nil]];
         [e setObject:tconst forKey:@"tconst"];
         NSString *ep = movie ? nil : EpisodeLabel([item objectForKey:@"last_watched"]);
@@ -6846,9 +6868,13 @@ static void SimklSync(void) {
         NSInteger status = 0;
         id act = SimklAPI(@"GET", @"/sync/activities", nil, &status);
         if (![act isKindOfClass:[NSDictionary class]]) return;
-        SimklPull(act);
-        SimklHistoryPull(act);
-        SimklWatchlistPull(act);
+        BeginStoreBatch();
+        @try {
+            SimklPull(act);
+            SimklHistoryPull(act);
+            SimklWatchlistPull(act);
+        }
+        @finally { EndStoreBatch(); }
     }
     @catch (NSException *e) { LogException(@"simkl", e); }
 }
@@ -6905,10 +6931,10 @@ static void SimklStart(BOOL fromSignIn) {
             if (!SimklOn()) {
                 if (fromSignIn || ![[NSFileManager defaultManager] fileExistsAtPath:SimklStatePath()]) return;
                 NSString *token = [SimklState() objectForKey:@"refresh"];
-                if ([token length] && [APIKey(@"SimklClientID") length]) {
+                if ([token length]) {
                     SimklSend(@"POST", @"/oauth2/revoke", NO,
                               FormBody([NSDictionary dictionaryWithObjectsAndKeys:token, @"token",
-                                        APIKey(@"SimklClientID"), @"client_id", nil]),
+                                        SimklClientID(), @"client_id", nil]),
                               @"application/x-www-form-urlencoded", nil, NULL);
                 }
                 for (NSDictionary *e in AllRatingEntries()) {
@@ -7753,8 +7779,10 @@ static void PurgeStaleAppConfig(void) {
     // holds up a page; FetchHTTPS still runs one request at a time.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), BackgroundQueue(), ^{
         @autoreleasepool {
+            BeginStoreBatch();
             @try { SyncLetterboxd(); }
             @catch (NSException *e) { LogException(@"letterboxd", e); }
+            @finally { EndStoreBatch(); }
             @try { TrimImageDisk(); }
             @catch (NSException *e) { LogException(@"imagedisk", e); }
         }

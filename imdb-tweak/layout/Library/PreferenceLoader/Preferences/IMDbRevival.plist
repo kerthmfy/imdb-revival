@@ -14,7 +14,7 @@
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>API keys</string>
-			<key>footerText</key><string>Free keys: omdbapi.com/apikey.aspx and themoviedb.org/settings/api. Relaunch IMDb after changing a key.</string>
+			<key>footerText</key><string>Free keys: omdbapi.com/apikey.aspx and themoviedb.org/settings/api. Fields accept paste: text or email a key to yourself, then copy it. Relaunch IMDb after changing a key.</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSEditTextCell</string>
@@ -35,7 +35,7 @@
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>Region</string>
-			<key>footerText</key><string>Age ratings, release dates, where to watch, Coming Soon and In Theaters follow this country. Where to watch is the striped Watch Now bar on a title's banner. Automatic uses the iPad's Region Format. Relaunch IMDb after changing it.</string>
+			<key>footerText</key><string>Age ratings, release dates, where to watch, Coming Soon and In Theaters follow this country. Where to watch is the striped Watch Now bar on a title's banner. Automatic uses this device's Region Format (Settings > General > International). Relaunch IMDb after changing it.</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSLinkListCell</string>
@@ -168,7 +168,7 @@
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>Sync</string>
-			<key>footerText</key><string>Syncs your ratings, watchlist (Plan to Watch) and check-ins (watch history) both ways with Simkl each time IMDb opens. Create an app at simkl.com/settings/developer (a TV, device or mobile app, not a server app), paste its Client ID here and choose Simkl. Then relaunch IMDb and enter the code it shows at simkl.com/pin. Choosing None disconnects Simkl and removes its ratings and watchlist titles from this iPad.</string>
+			<key>footerText</key><string>Syncs your ratings, watchlist (Plan to Watch) and check-ins (watch history) both ways with Simkl each time IMDb opens. Choose Simkl, relaunch IMDb and enter the code it shows at simkl.com/pin. The Client ID is optional: leave it empty to use IMDb Revival's own, or paste the ID of your own Simkl app. Choosing None disconnects Simkl and removes its ratings and watchlist titles from this device.</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSLinkListCell</string>
@@ -190,7 +190,7 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSEditTextCell</string>
-			<key>label</key><string>Simkl Client ID</string>
+			<key>label</key><string>Client ID (optional)</string>
 			<key>key</key><string>SimklClientID</string>
 			<key>defaults</key><string>com.imdbrevival.settings</string>
 			<key>autoCaps</key><string>none</string>

@@ -108,22 +108,41 @@ Tapping any poster or person opens its page, so you can browse from title to act
 | Keep images on device | saves posters and photos (up to 40 MB); off deletes them |
 | Letterboxd username | imports the star ratings from your public Letterboxd diary |
 | Sync service | None or Simkl. None disconnects Simkl and removes its ratings and watchlist titles from the device. |
-| Simkl Client ID | the Client ID of your own Simkl app (see below) |
+| Simkl Client ID | optional: your own Simkl app's Client ID instead of IMDb Revival's (see below) |
 | Logging | writes every request to the app's `Documents/imdb-probe.jsonl` for debugging. Leave it off: the file grows without limit. |
 
 Changes take effect the next time IMDb is opened.
 
+The key fields accept paste, which is easier than typing a 32-character key on the device.
+Text or email the key to yourself, or open the key page in the device's Safari, then copy it.
+On a jailbroken device with OpenSSH you can also set both keys from a computer:
+
+```sh
+ssh root@<device-ip> 'cat > /Library/IMDbRevival/keys.plist' <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>OMDbAPIKey</key><string>your-omdb-key</string>
+  <key>TMDBAPIKey</key><string>your-tmdb-key</string>
+</dict></plist>
+PLIST
+```
+
+Keys typed in Settings win over this file.
+
 ### Connecting Simkl
 
-1. At [simkl.com/settings/developer](https://simkl.com/settings/developer), create an app.
-   Choose a TV, device or mobile app, not a server app.
-2. In Settings > IMDb Revival, paste its Client ID and set Sync service to Simkl.
-3. Open IMDb. An alert shows a code. Enter it at [simkl.com/pin](https://simkl.com/pin) on
+1. In Settings > IMDb Revival, set Sync service to Simkl.
+2. Open IMDb. An alert shows a code. Enter it at [simkl.com/pin](https://simkl.com/pin) on
    any device, and the alert closes by itself.
 
-The first sync imports up to 100 new rated titles and 300 new watchlist titles each time IMDb
-opens, newest first, so a large library takes a few launches. Changes and removals apply right
-away. Removing a title from the watchlist in IMDb removes it from Simkl only while it is still
+You sign in to your own Simkl account; the tweak only ever sees your data. It uses IMDb
+Revival's own Simkl Client ID, so no developer account is needed. To use your own Simkl app
+instead, create one at [simkl.com/settings/developer](https://simkl.com/settings/developer)
+(a TV, device or mobile app, not a server app) and paste its Client ID in Settings.
+
+The first sync brings in your whole library (ratings, watchlist and watch history) within a
+minute of opening IMDb, with Simkl's posters. Changes and removals apply right away. Removing a title from the watchlist in IMDb removes it from Simkl only while it is still
 in Plan to Watch there, so a title you have since watched or rated keeps its history.
 
 ## How it works
