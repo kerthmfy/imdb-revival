@@ -34,6 +34,19 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>Letterboxd</string>
+			<key>footerText</key><string>Imports the star ratings from your public Letterboxd diary (your latest entries, about 50) each time IMDb opens. ★★★★½ becomes 9/10. Nothing is sent to Letterboxd.</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>label</key><string>Username</string>
+			<key>key</key><string>LetterboxdUser</string>
+			<key>defaults</key><string>com.imdbrevival.settings</string>
+			<key>autoCaps</key><string>none</string>
+			<key>noAutoCorrect</key><true/>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>Diagnostics</string>
 			<key>footerText</key><string>Writes every request to the IMDb app's Documents/imdb-probe.jsonl. Leave off unless debugging; the file grows without limit.</string>
 		</dict>
@@ -50,7 +63,7 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>footerText</key><string>IMDb Revival 1.0.7
+			<key>footerText</key><string>IMDb Revival 1.0.10
 Made with ♥ by kerthmfy
 github.com/kerthmfy/imdb-revival</string>
 			<key>footerAlignment</key><integer>1</integer>

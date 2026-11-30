@@ -32,6 +32,9 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
   - **Rate titles**. Your rating shows on the title page and in **Your Ratings**. Ratings are
     stored on the device only.
   - **Recommended for you** on the home screen, built from the titles you rated 7 or higher.
+  - **Letterboxd ratings**: enter your Letterboxd username in Settings and the star ratings
+    from your public diary (the latest ~50 entries) are imported each time IMDb opens.
+    ★★★★½ becomes 9/10. Nothing is sent to Letterboxd.
 
 Tapping any poster or person opens its page, so you can browse from title to actor to title.
 
@@ -65,7 +68,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
 1. Build the package (see below), or use a release `.deb` if one is published.
 2. Copy it to the device and install it:
    ```sh
-   dpkg -i com.kerth.imdbrevival_1.0.7_iphoneos-arm.deb
+   dpkg -i com.kerth.imdbrevival_1.0.10_iphoneos-arm.deb
    ```
 3. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
 4. Close IMDb completely (double-press Home, swipe it away), then open it again.
@@ -76,6 +79,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
 |---|---|
 | OMDb key | ratings, Metascore, plot, genres, runtime, certificate, release date, director, writers |
 | TMDB key | cast, photos, banners, actor pages, filmography, user reviews, recommendations, charts |
+| Letterboxd username | imports the star ratings from your public Letterboxd diary |
 | Logging | writes every request to the app's `Documents/imdb-probe.jsonl` for debugging. Leave it off: the file grows without limit. |
 
 Changes take effect the next time IMDb is opened.

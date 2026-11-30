@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"1.0.7"
+#define kBuildTag @"1.0.10"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -2660,6 +2660,12 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
             // envelope keeps both: same dictionary under both names, so a getter
             // finds the synopsis whichever key it asks for.
             [d setObject:data forKey:@"resource"];
+            // -[IMTitleMaindetailsAppResponse userData] reads `user` from the
+            // top of the body (rawData), not from data/resource: that is what
+            // the Rate button shows.
+            id user = [(NSMutableDictionary *)data objectForKey:@"user"];
+            if (user) [d setObject:user forKey:@"user"];
+            else [d removeObjectForKey:@"user"];
         }
         NSData *out = [NSJSONSerialization dataWithJSONObject:d options:0 error:NULL];
         if (out) {
@@ -4101,15 +4107,20 @@ static NSString *QueryValue(NSURLRequest *request, NSString *name) {
     return nil;
 }
 
-static NSData *AppEnvelope(NSDictionary *data) {
+// `exp` is how long the app's own response cache (Library/Caches/URLCache)
+// reuses the answer without asking again. Answers built from the ratings store
+// pass 0: Letterboxd imports change it behind the app's back.
+static NSData *AppEnvelopeTTL(NSDictionary *data, long long ttl) {
     NSDictionary *meta = [NSDictionary dictionaryWithObjectsAndKeys:
                           [NSNumber numberWithInt:21], @"serverTimeMs",
                           @"imdb-revival-local", @"requestId", nil];
     NSDictionary *root = [NSDictionary dictionaryWithObjectsAndKeys:
                           meta, @"@meta", data, @"data", data, @"resource",
-                          [NSNumber numberWithLongLong:(long long)time(NULL) + 3600], @"exp", nil];
+                          [NSNumber numberWithLongLong:(long long)time(NULL) + ttl], @"exp", nil];
     return [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
 }
+
+static NSData *AppEnvelope(NSDictionary *data) { return AppEnvelopeTTL(data, 3600); }
 
 static NSInteger QueryInt(NSURLRequest *request, NSString *name, NSInteger fallback) {
     NSString *v = QueryValue(request, name);
@@ -4199,7 +4210,7 @@ static NSData *RatingBody(NSURLRequest *request, NSString **errOut) {
     NSMutableDictionary *data = [NSMutableDictionary dictionary];
     [data setObject:tconst forKey:@"tconst"];
     if ([mine objectForKey:@"user_rating"]) [data setObject:[mine objectForKey:@"user_rating"] forKey:@"user_rating"];
-    return AppEnvelope(data);
+    return AppEnvelopeTTL(data, 0);
 }
 
 // app.imdb.com/user/<uconst>/ratings?start=&limit=&sort=[&user_rating=N]
@@ -4222,12 +4233,12 @@ static NSData *RatingHistoryBody(NSURLRequest *request) {
         return asc ? r : (NSComparisonResult)(-r);
     }];
     NSInteger start = QueryInt(request, @"start", 0), limit = QueryInt(request, @"limit", 25);
-    return AppEnvelope([NSDictionary dictionaryWithObjectsAndKeys:
+    return AppEnvelopeTTL([NSDictionary dictionaryWithObjectsAndKeys:
                         PageOf(all, start, limit), @"user_ratings",
                         [NSNumber numberWithUnsignedInteger:[all count]], @"total",
                         [NSNumber numberWithInteger:start], @"start",
                         [NSNumber numberWithInteger:limit], @"limit",
-                        sort, @"sort", @"ur00000001", @"user_uconst", nil]);
+                        sort, @"sort", @"ur00000001", @"user_uconst", nil], 0);
 }
 
 // api.imdbws.com/user/<uconst>/recommendations (IMRecommendationsResponse:
@@ -4650,6 +4661,141 @@ static dispatch_queue_t FetchQueue(void) {
     static dispatch_queue_t q = NULL;
     if (!q) q = dispatch_queue_create("com.imdbrevival.fetch", NULL);
     return q;
+}
+
+#pragma mark - Letterboxd (your public diary feed -> the ratings store)
+
+// letterboxd.com/<user>/rss/ lists the member's recent diary entries (about 50),
+// each with letterboxd:memberRating (0.5-5 stars) and tmdb:movieId. Rated films
+// are copied into the ratings store, so they show on title pages, in Your
+// Ratings and in Recommended for you. One-way: nothing is sent to Letterboxd.
+// A rating made in the app after the diary entry wins over it.
+static NSString *LetterboxdStatePath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/imdb-revival-letterboxd.plist"];
+}
+
+// "kerth", "@kerth", "letterboxd.com/kerth/" -> "kerth"; nil when not a username.
+static NSString *LetterboxdUser(void) {
+    NSString *v = APIKey(@"LetterboxdUser");
+    if (![v length]) return nil;
+    NSRange r = [v rangeOfString:@"letterboxd.com/"];
+    if (r.location != NSNotFound) v = [v substringFromIndex:NSMaxRange(r)];
+    v = [[v componentsSeparatedByString:@"/"] objectAtIndex:0];
+    if ([v hasPrefix:@"@"]) v = [v substringFromIndex:1];
+    NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"] invertedSet];
+    if (![v length] || [v rangeOfCharacterFromSet:bad].location != NSNotFound) return nil;
+    return [v lowercaseString];
+}
+
+static NSString *FeedTag(NSString *item, NSString *tag) {
+    NSRange a = [item rangeOfString:[NSString stringWithFormat:@"<%@>", tag]];
+    if (a.location == NSNotFound) return nil;
+    NSUInteger from = NSMaxRange(a);
+    NSRange b = [item rangeOfString:[NSString stringWithFormat:@"</%@>", tag]
+                            options:0 range:NSMakeRange(from, [item length] - from)];
+    if (b.location == NSNotFound) return nil;
+    return [[item substringWithRange:NSMakeRange(from, b.location - from)]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+// pubDate "Sat, 28 Nov 2026 02:58:51 +1300" -> the store's local
+// "yyyy-MM-ddTHH:mm:ss"; falls back to the watched date at midnight.
+static NSString *FeedRatingDate(NSString *item) {
+    NSLocale *posix = [[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease];
+    NSDateFormatter *inFmt = [[[NSDateFormatter alloc] init] autorelease];
+    [inFmt setLocale:posix];
+    [inFmt setDateFormat:@"EEE, dd MMM yyyy HH:mm:ss Z"];
+    NSDate *d = FeedTag(item, @"pubDate") ? [inFmt dateFromString:FeedTag(item, @"pubDate")] : nil;
+    if (d) {
+        NSDateFormatter *out = [[[NSDateFormatter alloc] init] autorelease];
+        [out setLocale:posix];
+        [out setDateFormat:@"yyyy-MM-dd'T'HH:mm:ss"];
+        return [out stringFromDate:d];
+    }
+    NSString *w = FeedTag(item, @"letterboxd:watchedDate");
+    return [w length] == 10 ? [w stringByAppendingString:@"T00:00:00"] : nil;
+}
+
+static void SyncLetterboxd(void) {
+    NSString *user = LetterboxdUser();
+    NSMutableDictionary *state = [NSMutableDictionary dictionaryWithContentsOfFile:LetterboxdStatePath()];
+    if (!state) state = [NSMutableDictionary dictionary];
+    NSString *prevUser = [state objectForKey:@"user"];
+    BOOL changed = !(user ? [user isEqualToString:prevUser] : prevUser == nil);
+
+    // A new or cleared username drops what the old one imported.
+    if (changed) {
+        for (NSDictionary *e in AllRatingEntries()) {
+            if ([[e objectForKey:@"source"] isEqualToString:@"letterboxd"]) SetRatingEntry([e objectForKey:@"tconst"], nil);
+        }
+        [state removeAllObjects];
+        if (user) [state setObject:user forKey:@"user"];
+        [state writeToFile:LetterboxdStatePath() atomically:YES];
+    }
+    if (!user) return;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (!changed && now - [[state objectForKey:@"syncedAt"] doubleValue] < 30 * 60) return;
+
+    NSInteger status = 0;
+    NSString *err = nil;
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://letterboxd.com/%@/rss/", user]];
+    NSData *body = FetchHTTPS(url, 15.0, &status, NULL, &err);
+    NSString *xml = body ? [[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] autorelease] : nil;
+    if (status != 200 || ![xml length]) {
+        ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"letterboxd", @"event", ProbeISO8601(), @"ts",
+                   [NSNumber numberWithInteger:status], @"status", (err ? err : @"no feed"), @"error", nil]);
+        return;
+    }
+
+    // tmdb movie id -> tconst, kept across launches so each film costs one
+    // TMDB call ever.
+    NSMutableDictionary *ids = [NSMutableDictionary dictionaryWithDictionary:
+                                ([state objectForKey:@"tconsts"] ? [state objectForKey:@"tconsts"] : [NSDictionary dictionary])];
+    NSMutableSet *done = [NSMutableSet set];
+    NSUInteger imported = 0;
+    NSArray *items = [xml componentsSeparatedByString:@"<item>"];
+    for (NSUInteger i = 1; i < [items count]; i++) {
+        NSString *item = [items objectAtIndex:i];
+        NSString *movieId = FeedTag(item, @"tmdb:movieId");
+        double stars = [FeedTag(item, @"letterboxd:memberRating") doubleValue];
+        // Newest first: a rewatch's latest rating is the one that counts.
+        if (![movieId length] || [done containsObject:movieId]) continue;
+        [done addObject:movieId];
+        if (stars <= 0) continue;
+        NSInteger rating = MAX(1, MIN(10, (NSInteger)lround(stars * 2)));
+        NSString *date = FeedRatingDate(item);
+
+        NSString *tconst = [ids objectForKey:movieId];
+        NSDictionary *have = tconst ? RatingEntry(tconst) : nil;
+        if (have && [[have objectForKey:@"source"] isEqualToString:@"letterboxd"] &&
+            [[have objectForKey:@"user_rating"] integerValue] == rating) continue;
+
+        NSMutableDictionary *e = nil;
+        id r = TmdbGetJSON([NSString stringWithFormat:@"movie/%@", movieId]);
+        NSDictionary *t = AppTitleFromTmdb(r, @"movie");
+        if (!t) continue;
+        e = [NSMutableDictionary dictionaryWithDictionary:t];
+        NSString *real = TmdbString(r, @"imdb_id");
+        if ([real hasPrefix:@"tt"]) [e setObject:real forKey:@"tconst"];
+        tconst = [e objectForKey:@"tconst"];
+        [ids setObject:tconst forKey:movieId];
+
+        have = RatingEntry(tconst);
+        if (have && ![[have objectForKey:@"source"] isEqualToString:@"letterboxd"] &&
+            [[have objectForKey:@"rating_date"] compare:(date ? date : @"")] == NSOrderedDescending) continue;
+        [e setObject:[NSNumber numberWithInteger:rating] forKey:@"user_rating"];
+        if (date) [e setObject:date forKey:@"rating_date"];
+        [e setObject:@"letterboxd" forKey:@"source"];
+        SetRatingEntry(tconst, e);
+        imported++;
+    }
+    [state setObject:ids forKey:@"tconsts"];
+    [state setObject:[NSNumber numberWithDouble:now] forKey:@"syncedAt"];
+    [state writeToFile:LetterboxdStatePath() atomically:YES];
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"letterboxd", @"event", ProbeISO8601(), @"ts",
+               [NSNumber numberWithUnsignedInteger:[items count] - 1], @"entries",
+               [NSNumber numberWithUnsignedInteger:imported], @"imported", nil]);
 }
 
 // A run-loop callback is only delivered in a mode the client thread runs; default
@@ -5424,6 +5570,16 @@ static void PurgeStaleAppConfig(void) {
     if (tlsFail) [t setObject:tlsFail forKey:@"reason"];
     [t setObject:[NSNumber numberWithBool:TLSFixImageLoaded()] forKey:@"image"];
     ProbeEmit(t);
+
+    // Off the fetch queue so a first import (one TMDB call per film) never
+    // holds up a page; FetchHTTPS still runs one request at a time.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        @autoreleasepool {
+            @try { SyncLetterboxd(); }
+            @catch (NSException *e) { LogException(@"letterboxd", e); }
+        }
+    });
 
     if (access([kLiveTestMark UTF8String], F_OK) == 0) {
         [[[[IMDBLiveTest alloc] init] autorelease] performSelectorInBackground:@selector(run:)
