@@ -83,13 +83,17 @@ Tapping any poster or person opens its page, so you can browse from title to act
 
 ## Install
 
-1. Build the package (see below), or use a release `.deb` if one is published.
-2. Copy it to the device and install it:
+1. Install IMDb Revival from Cydia: **Sources → Edit → Add**, enter
+   `https://kerthmfy.github.io/repo/`, then find **IMDb Revival** in that source.
+   Cydia installs Mobile Substrate, PreferenceLoader and TLSFix with it if they are missing.
+
+   Or download the `.deb` from the [releases](https://github.com/kerthmfy/imdb-revival/releases)
+   (or build it, see below), copy it to the device and install it:
    ```sh
    dpkg -i com.kerth.imdbrevival_1.8.1_iphoneos-arm.deb
    ```
-3. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
-4. Fully close IMDb completely, then open it again.
+2. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
+3. Fully close IMDb completely, then open it again.
 
 ## Settings
 
