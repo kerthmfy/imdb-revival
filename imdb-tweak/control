@@ -6,6 +6,8 @@ Description: Brings the IMDb 3.4.2 app back to life on iOS 6 (iPad and iPhone): 
 Maintainer: kerthfyadao
 Author: kerthfyadao
 Section: Tweaks
-Icon: file:///Library/IMDbRevival/icon.png
+Icon: https://kerthmfy.github.io/repo/assets/icons/imdb-revival.png
 Depends: mobilesubstrate, com.skyglow.tlsfix, preferenceloader
 Homepage: https://github.com/kerthmfy/imdb-revival
+Depiction: https://kerthmfy.github.io/repo/p/imdb-revival/
+Tag: purpose::extension
