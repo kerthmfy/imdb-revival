@@ -48,6 +48,13 @@
 			<key>cell</key><string>PSGroupCell</string>
 			<key>footerText</key><string>Movie and person data from TMDB and OMDb. This product uses the TMDB API but is not endorsed or certified by TMDB. Not affiliated with IMDb.</string>
 		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>footerText</key><string>IMDb Revival 1.0.2
+Made with ♥ by kerthmfy
+github.com/kerthmfy/imdb-revival</string>
+			<key>footerAlignment</key><integer>1</integer>
+		</dict>
 	</array>
 </dict>
 </plist>

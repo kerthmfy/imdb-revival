@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"1.0.0"
+#define kBuildTag @"1.0.2"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -3849,7 +3849,69 @@ static NSString *ExtraRouteName(NSURLRequest *request) {
         [path hasSuffix:@"/filmography"]) return @"name-filmography";
     if ([host isEqualToString:@"app.imdb.com"] &&
         ([path hasPrefix:@"/chart/"] || [path isEqualToString:@"/boxoffice"])) return @"chart";
+    if ([host isEqualToString:@"app.imdb.com"] &&
+        ([path hasPrefix:@"/auth/"] || [path hasPrefix:@"/register/"])) return @"auth";
+    // What the app asks for right after a pretend sign-in: the account's lists,
+    // watchlist, recommendations and the SSO cookie call. Answered as an empty
+    // new account; a 404 here is what raised "Network Error".
+    if (([host isEqualToString:@"app.imdb.com"] && [path hasPrefix:@"/lists/ur"]) ||
+        ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/user/ur"]) ||
+        ([host isEqualToString:@"api.imdbws.com"] &&
+         [path rangeOfString:@"watchlist-v1.jstl"].location != NSNotFound) ||
+        ([host isEqualToString:@"secure.imdb.com"] && [path isEqualToString:@"/register/mobileauth"]))
+        return @"user-empty";
     return nil;
+}
+
+// Empty account data, readable by both model halves: app routes read "data",
+// zulu routes read "resource". Absent keys read as empty lists in the app.
+static NSData *UserEmptyBody(void) {
+    NSDictionary *empty = [NSDictionary dictionaryWithObjectsAndKeys:
+                           [NSArray array], @"list",
+                           [NSArray array], @"lists",
+                           [NSArray array], @"items",
+                           [NSArray array], @"recommendations",
+                           [NSNumber numberWithInt:0], @"total",
+                           [NSNumber numberWithInt:0], @"totalCount",
+                           [NSNumber numberWithInt:0], @"start",
+                           nil];
+    NSDictionary *meta = [NSDictionary dictionaryWithObjectsAndKeys:
+                          [NSNumber numberWithInt:21], @"serverTimeMs",
+                          @"imdb-revival-local", @"requestId", nil];
+    NSDictionary *root = [NSDictionary dictionaryWithObjectsAndKeys:
+                          meta, @"@meta", empty, @"data", empty, @"resource", nil];
+    return [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
+}
+
+// Pretend sign-in. IMDb accounts are gone, so "Sign in with IMDb" and "Create a
+// new IMDb account" (POST app.imdb.com/auth/<user> and /register/<user>) are
+// answered with a local account in the shape -[UserManager handleLoginResponse:]
+// reads from "data". The app stores it and shows the user as signed in; any
+// password works. Watchlist, ratings and lists stay unsynced.
+static NSData *AuthBody(NSURLRequest *request) {
+    NSString *path = request.URL.path ? request.URL.path : @"";
+    NSString *user = [[path lastPathComponent] stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    user = [user stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (![user length]) user = @"revival";
+    NSString *nick = [[user componentsSeparatedByString:@"@"] objectAtIndex:0];
+    if (![nick length]) nick = @"revival";
+    NSString *email = ([user rangeOfString:@"@"].location != NSNotFound) ? user : @"";
+    NSDictionary *data = [NSDictionary dictionaryWithObjectsAndKeys:
+                          @"imdb-revival-local", @"apptoken",
+                          @"imdb-revival-local", @"ssotoken",
+                          @"ur00000001", @"user_uconst",
+                          nick, @"realname",
+                          nick, @"nick",
+                          email, @"email",
+                          [NSNumber numberWithBool:NO], @"pro",
+                          @"active", @"status",
+                          nil];
+    NSDictionary *meta = [NSDictionary dictionaryWithObjectsAndKeys:
+                          [NSNumber numberWithInt:21], @"serverTimeMs",
+                          @"imdb-revival-local", @"requestId", nil];
+    NSDictionary *root = [NSDictionary dictionaryWithObjectsAndKeys:
+                          meta, @"@meta", data, @"data", nil];
+    return [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
 }
 
 static NSString *QueryValue(NSURLRequest *request, NSString *name) {
@@ -4703,6 +4765,8 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         else if ([route isEqualToString:@"moviegenre"]) body = MovieGenreBody(request, &err);
         else if ([route isEqualToString:@"name-filmography"]) body = NameFilmographyBody(request, &err);
         else if ([route isEqualToString:@"chart"]) body = ChartBody(request, &err);
+        else if ([route isEqualToString:@"auth"]) body = AuthBody(request);
+        else if ([route isEqualToString:@"user-empty"]) body = UserEmptyBody();
     } @catch (NSException *e) {
         LogException(@"extraServe", e);
         body = nil;
@@ -5742,6 +5806,22 @@ static id PlotValueFromHalves(id object, NSString *selectorName) {
 // any more: Best Picture Winners (/feature/best_picture) and DVD Bestsellers
 // (Amazon). They are dropped, and Your History, which reads the app's own
 // local browse history and needs no sign-in, takes their place.
+// Credit on the app's About screen (side bar > More > About): small footer text
+// under the version section, no link.
+@interface NSObject (IMRevivalAbout)
+- (void)setFooterTitle:(NSString *)title;
+@end
+
+%hook AboutController
+- (void)addVersionToSection:(id)section {
+    %orig;
+    if ([section respondsToSelector:@selector(setFooterTitle:)]) {
+        [section setFooterTitle:[NSString stringWithFormat:
+            @"IMDb Revival %@ \u00b7 made with \u2665 by kerthmfy", kBuildTag]];
+    }
+}
+%end
+
 %hook IMAllChartsViewController
 - (void)setChartContents:(NSArray *)contents {
     if ([contents isKindOfClass:[NSArray class]]) {
