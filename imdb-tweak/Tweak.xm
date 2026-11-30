@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"1.4.0"
+#define kBuildTag @"1.4.1"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -3320,11 +3320,17 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
     if ([root isKindOfClass:[NSDictionary class]]) {
         id movies = [root objectForKey:@"movie_results"];
         id shows = [root objectForKey:@"tv_results"];
+        // An episode's IMDb id lands under tv_episode_results, with its show
+        // id and numbers: its own credits (regulars plus guest stars) and stills.
+        id episodes = [root objectForKey:@"tv_episode_results"];
         if ([movies isKindOfClass:[NSArray class]] && [movies count]) {
             picked = [movies objectAtIndex:0];
         } else if ([shows isKindOfClass:[NSArray class]] && [shows count]) {
             picked = [shows objectAtIndex:0];
             kind = @"tv";
+        } else if ([episodes isKindOfClass:[NSArray class]] && [episodes count]) {
+            picked = [episodes objectAtIndex:0];
+            kind = @"episode";
         }
     }
     if (!picked) {
@@ -3335,7 +3341,7 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
         NSMutableDictionary *meta = [NSMutableDictionary dictionary];
         NSString *overview = TmdbString(picked, @"overview");
         if ([overview length]) [meta setObject:overview forKey:@"overview"];
-        NSString *backdrop = TmdbString(picked, @"backdrop_path");
+        NSString *backdrop = TmdbString(picked, [kind isEqualToString:@"episode"] ? @"still_path" : @"backdrop_path");
         if ([backdrop hasPrefix:@"/"]) backdrop = [backdrop substringFromIndex:1];
         if ([backdrop length]) [meta setObject:backdrop forKey:@"backdrop"];
         *metaOut = meta;
@@ -3343,17 +3349,29 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
 
     id movieId = [picked objectForKey:@"id"];
     if (![movieId respondsToSelector:@selector(stringValue)]) return nil;
+    // The TMDB path every request below is made on.
+    NSString *tmdbPath = [NSString stringWithFormat:@"%@/%@", kind, [movieId stringValue]];
+    BOOL isEpisode = [kind isEqualToString:@"episode"];
+    if (isEpisode) {
+        id show = [picked objectForKey:@"show_id"];
+        id sn = [picked objectForKey:@"season_number"], en = [picked objectForKey:@"episode_number"];
+        if (![show respondsToSelector:@selector(stringValue)] || ![sn respondsToSelector:@selector(stringValue)] ||
+            ![en respondsToSelector:@selector(stringValue)]) return nil;
+        tmdbPath = [NSString stringWithFormat:@"tv/%@/season/%@/episode/%@",
+                    [show stringValue], [sn stringValue], [en stringValue]];
+    }
 
     // The title page's Photos row: TMDB's wide stills for the same id. Kept as
     // file names plus size, like `backdrop`, and served through the
     // /images/tmdb/ relay. A failure here costs the row, never the cast.
     if (metaOut && *metaOut) {
         NSString *imagesURL = [NSString stringWithFormat:
-                               @"https://api.themoviedb.org/3/%@/%@/images?include_image_language=null,en&api_key=%@",
-                               kind, [movieId stringValue], key];
+                               @"https://api.themoviedb.org/3/%@/images?include_image_language=null,en&api_key=%@",
+                               tmdbPath, key];
         NSData *ibody = FetchHTTPS([NSURL URLWithString:imagesURL], 8.0, NULL, NULL, NULL);
         id iroot = ibody ? [NSJSONSerialization JSONObjectWithData:ibody options:0 error:NULL] : nil;
-        id backdrops = [iroot isKindOfClass:[NSDictionary class]] ? [iroot objectForKey:@"backdrops"] : nil;
+        id backdrops = [iroot isKindOfClass:[NSDictionary class]]
+                       ? [iroot objectForKey:(isEpisode ? @"stills" : @"backdrops")] : nil;
         NSMutableArray *stills = [NSMutableArray array];
         if ([backdrops isKindOfClass:[NSArray class]]) {
             for (id b in backdrops) {
@@ -3379,10 +3397,11 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
         // resolved only if it is opened.
         [*metaOut setObject:kind forKey:@"tmdbKind"];
         [*metaOut setObject:[movieId stringValue] forKey:@"tmdbId"];
-        NSString *detailsURL = [NSString stringWithFormat:
-                                @"https://api.themoviedb.org/3/%@/%@?append_to_response=recommendations,reviews,%@,watch/providers&api_key=%@",
-                                kind, [movieId stringValue],
-                                ([kind isEqualToString:@"tv"] ? @"content_ratings" : @"release_dates"), key];
+        NSString *detailsURL = isEpisode
+            ? [NSString stringWithFormat:@"https://api.themoviedb.org/3/%@?api_key=%@", tmdbPath, key]
+            : [NSString stringWithFormat:
+               @"https://api.themoviedb.org/3/%@?append_to_response=recommendations,reviews,%@,watch/providers&api_key=%@",
+               tmdbPath, ([kind isEqualToString:@"tv"] ? @"content_ratings" : @"release_dates"), key];
         NSData *dbody = FetchHTTPS([NSURL URLWithString:detailsURL], 8.0, NULL, NULL, NULL);
         id droot = dbody ? [NSJSONSerialization JSONObjectWithData:dbody options:0 error:NULL] : nil;
         if ([droot isKindOfClass:[NSDictionary class]]) {
@@ -3444,12 +3463,16 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
     // /tv/<id>/credits carries the same cast shape as the movie route: name,
     // character, profile_path.
     NSString *credits = [NSString stringWithFormat:
-                         @"https://api.themoviedb.org/3/%@/%@/credits?api_key=%@",
-                         kind, [movieId stringValue], key];
+                         @"https://api.themoviedb.org/3/%@/credits?api_key=%@",
+                         tmdbPath, key];
     NSData *cbody = FetchHTTPS([NSURL URLWithString:credits], 8.0, NULL, NULL, errOut);
     if (!cbody) return nil;
     id croot = [NSJSONSerialization JSONObjectWithData:cbody options:0 error:NULL];
     id cast = [croot isKindOfClass:[NSDictionary class]] ? [croot objectForKey:@"cast"] : nil;
+    id guests = [croot isKindOfClass:[NSDictionary class]] ? [croot objectForKey:@"guest_stars"] : nil;
+    if ([guests isKindOfClass:[NSArray class]] && [guests count]) {
+        cast = [([cast isKindOfClass:[NSArray class]] ? cast : [NSArray array]) arrayByAddingObjectsFromArray:guests];
+    }
     if (![cast isKindOfClass:[NSArray class]]) {
         if (errOut) *errOut = @"tmdb: no cast";
         return nil;

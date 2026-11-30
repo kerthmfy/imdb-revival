@@ -10,7 +10,7 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
 
 ## What works
 
-- **Home screen**: hero carousel, Coming Soon, Now in Theaters
+- **Home screen**: hero carousel, Coming Soon, Now in Theaters, and Recommended for you
 - **Search** for movies, shows and people
 - **Title pages**:
   - banner, poster, rating, overview, director, writers and full cast with photos;
@@ -21,7 +21,8 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
   - your region's age rating (MTRCB in the Philippines) and release date;
   - a **Watch Now** bar on the banner naming the services the title streams on in your
     region (can be switched off).
-- **TV series**: the Episode Guide with a season picker; each episode opens its own page.
+- **TV series**: the Episode Guide with a season picker. Each episode opens its own page with
+  its cast, guest stars and stills.
 - **Actor pages**: banner, portrait, biography, birth details, Known For, photos, All Filmography
 - **Genres**: tap a genre for the top 50 films in it
 - **Charts** (new side bar section):
@@ -29,18 +30,16 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
   - Trending Movies and Trending Celebrities;
   - Box Office and Popular TV;
   - Your History.
-
 - **Your account**:
   - **Sign in** with any email and password. The account is local to the app: nothing is sent
     anywhere.
   - **Rate titles**. Your rating shows on the title page and in **Your Ratings**. Ratings are
     stored on the device only.
   - **Recommended for you** on the home screen, built from the titles you rated 7 or higher.
-  - **Letterboxd ratings**: enter your Letterboxd username in Settings and the star ratings
+  - **Letterboxd**: enter your Letterboxd username in Settings and the star ratings and reviews
     from your public diary (the latest ~50 entries) are imported each time IMDb opens.
-    ★★★★½ becomes 9/10, and your reviews show first under User Reviews. Nothing is sent to
+    ★★★★½ becomes 9/10, and your review shows first under User Reviews. Nothing is sent to
     Letterboxd.
-
 - **Region**: certificates, release dates, where to watch, Coming Soon and In Theaters follow
   the country chosen in Settings (about 40 countries, or Automatic).
 - **Speed**: posters and photos you have seen are kept on the device (up to 40 MB), and
@@ -78,7 +77,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
 1. Build the package (see below), or use a release `.deb` if one is published.
 2. Copy it to the device and install it:
    ```sh
-   dpkg -i com.kerth.imdbrevival_1.4.0_iphoneos-arm.deb
+   dpkg -i com.kerth.imdbrevival_1.4.1_iphoneos-arm.deb
    ```
 3. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
 4. Close IMDb completely (double-press Home, swipe it away), then open it again.
