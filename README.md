@@ -16,7 +16,8 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
   - banner, poster, rating, overview, director, writers and full cast with photos;
   - genres, release date, runtime, certificate, tagline, Storyline;
   - a Photos row, and full-screen photos;
-  - You Might Also Like.
+  - You Might Also Like;
+  - User Reviews from TMDB, and the Metascore from OMDb.
 - **Actor pages**: banner, portrait, biography, birth details, Known For, photos, All Filmography
 - **Genres**: tap a genre for the top 50 films in it
 - **Charts** (new side bar section):
@@ -25,11 +26,22 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
   - Box Office and Popular TV;
   - Your History.
 
+- **Your account**:
+  - **Sign in** with any email and password. The account is local to the app: nothing is sent
+    anywhere.
+  - **Rate titles**. Your rating shows on the title page and in **Your Ratings**. Ratings are
+    stored on the device only.
+  - **Recommended for you** on the home screen, built from the titles you rated 7 or higher.
+
 Tapping any poster or person opens its page, so you can browse from title to actor to title.
 
 ## What doesn't
 
-- **Signing in, watchlist, ratings, lists, check-ins**: IMDb's account system is gone.
+- **Real IMDb accounts**: IMDb's account system for this app is gone, so sign-in is local
+  only and nothing syncs with imdb.com.
+- **Watchlist, lists, check-ins**: these are not saved yet.
+- **Sharing ratings**: the "Share my rating" option is removed.
+- **Metacritic critic reviews**: only the Metascore is shown, without critic counts or links.
 - **Trailers**: the old video host no longer serves them.
 - **Showtimes**: there is no free source, so the menu entries are removed.
 - **News, trivia, quotes, goofs**: there is no free source, so these sections stay hidden.
@@ -53,7 +65,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
 1. Build the package (see below), or use a release `.deb` if one is published.
 2. Copy it to the device and install it:
    ```sh
-   dpkg -i com.kerth.imdbrevival_1.0.1_iphoneos-arm.deb
+   dpkg -i com.kerth.imdbrevival_1.0.7_iphoneos-arm.deb
    ```
 3. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
 4. Close IMDb completely (double-press Home, swipe it away), then open it again.
@@ -62,8 +74,8 @@ Tapping any poster or person opens its page, so you can browse from title to act
 
 | Setting | What it does |
 |---|---|
-| OMDb key | ratings, plot, genres, runtime, certificate, release date, director, writers |
-| TMDB key | cast, photos, banners, actor pages, filmography, recommendations, charts |
+| OMDb key | ratings, Metascore, plot, genres, runtime, certificate, release date, director, writers |
+| TMDB key | cast, photos, banners, actor pages, filmography, user reviews, recommendations, charts |
 | Logging | writes every request to the app's `Documents/imdb-probe.jsonl` for debugging. Leave it off: the file grows without limit. |
 
 Changes take effect the next time IMDb is opened.
