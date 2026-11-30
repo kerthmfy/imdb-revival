@@ -50,7 +50,7 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>footerText</key><string>IMDb Revival 1.0.2
+			<key>footerText</key><string>IMDb Revival 1.0.7
 Made with ♥ by kerthmfy
 github.com/kerthmfy/imdb-revival</string>
 			<key>footerAlignment</key><integer>1</integer>

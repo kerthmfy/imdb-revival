@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"1.0.2"
+#define kBuildTag @"1.0.7"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -277,7 +277,7 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut, NSMutable
 // 3 = cast entries carry `tmdbId` (4.50), 4 = adds `tmdbKind`, `tagline` and
 // `similar` from the details request (4.51). An entry below the current value
 // is refetched once.
-#define kTmdbMetaVersion 4
+#define kTmdbMetaVersion 5
 #define kTmdbStillsMax 12
 #define kHeroImagesMax 5
 static NSString *TitleInfoSource(void);
@@ -1120,6 +1120,46 @@ static NSMutableArray *WritersFromStars(NSArray *stars) {
     return out;
 }
 
+// --- your ratings ------------------------------------------------------------
+// Ratings made while signed in to the pretend account, kept on the device in the
+// app's Documents: tconst -> the IMAppTitle the rating history lists, plus
+// user_rating and rating_date. IMDb's servers are gone, so this is the account.
+static NSString *RatingsPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/imdb-revival-ratings.plist"];
+}
+
+static NSMutableDictionary *gRatings = nil;
+
+static NSMutableDictionary *RatingsLocked(void) {
+    if (!gRatings) {
+        NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:RatingsPath()];
+        gRatings = [[NSMutableDictionary alloc] initWithDictionary:(disk ? disk : [NSDictionary dictionary])];
+    }
+    return gRatings;
+}
+
+static NSDictionary *RatingEntry(NSString *tconst) {
+    if (![tconst length]) return nil;
+    @synchronized([NSFileManager class]) {
+        return [[[RatingsLocked() objectForKey:tconst] retain] autorelease];
+    }
+}
+
+static void SetRatingEntry(NSString *tconst, NSDictionary *entry) {
+    if (![tconst length]) return;
+    @synchronized([NSFileManager class]) {
+        if (entry) [RatingsLocked() setObject:entry forKey:tconst];
+        else [RatingsLocked() removeObjectForKey:tconst];
+        [RatingsLocked() writeToFile:RatingsPath() atomically:YES];
+    }
+}
+
+static NSArray *AllRatingEntries(void) {
+    @synchronized([NSFileManager class]) {
+        return [RatingsLocked() allValues];
+    }
+}
+
 // The suggestion API knows five things: name, year, type, principal cast and
 // poster. Everything else in the fixture would be Fight Club's plot, quote and
 // reviews under another film's name, so those keys are emptied rather than
@@ -1178,6 +1218,23 @@ static void ApplyTitleInfoToTitleData(NSMutableDictionary *d, NSDictionary *info
     }
     if ([info objectForKey:@"rating"]) [d setObject:[info objectForKey:@"rating"] forKey:@"rating"];
     if ([info objectForKey:@"votes"]) [d setObject:[info objectForKey:@"votes"] forKey:@"num_votes"];
+
+    // User Reviews: the first TMDB review is the teaser, and `has` names the
+    // list so the widget shows.
+    NSArray *reviews = [info objectForKey:@"reviews"];
+    if ([reviews isKindOfClass:[NSArray class]] && [reviews count]) {
+        [d setObject:[reviews objectAtIndex:0] forKey:@"user_comment"];
+        [d setObject:[NSArray arrayWithObject:@"user_comments"] forKey:@"has"];
+    }
+    // Your rating, from the device's ratings store (IMTitleUserData reads "user").
+    NSDictionary *mine = RatingEntry([info objectForKey:@"tconst"]);
+    if ([mine objectForKey:@"user_rating"]) {
+        [d setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                      [mine objectForKey:@"user_rating"], @"user_rating",
+                      @"ur00000001", @"user_uconst", nil] forKey:@"user"];
+    } else {
+        [d removeObjectForKey:@"user"];
+    }
 
     NSArray *genres = [info objectForKey:@"genres"];
     if ([genres isKindOfClass:[NSArray class]] && [genres count]) {
@@ -1265,8 +1322,41 @@ static NSString *ISODateFromOmdb(id v) {
     return [out stringFromDate:d];
 }
 
+// Metacritic as the app's IMMetacriticInfo: OMDb gives the Metascore but not
+// how many critics, so reviewCount is 0 (the widget's gate and wording are
+// adjusted for that in the IMTitlePageMetascoreWidget hooks). No metacriticUrl:
+// metacritic.com does not load on iOS 6, and without a URL the Metacritic
+// screen leaves out its "See All Reviews" link.
+static NSDictionary *MetacriticFromInfo(NSDictionary *info) {
+    NSNumber *score = [info objectForKey:@"metascore"];
+    if (![score isKindOfClass:[NSNumber class]] || [score intValue] <= 0) return nil;
+    return [NSDictionary dictionaryWithObjectsAndKeys:
+            score, @"metaScore",
+            [NSNumber numberWithInt:0], @"reviewCount",
+            [NSArray array], @"reviews",
+            nil];
+}
+
+// One TMDB recommendation (FetchTmdbCastMeta's `similar` entry) as a zulu title.
+static NSMutableDictionary *ZuluTitleFromSimilar(NSDictionary *e) {
+    NSMutableDictionary *t = [NSMutableDictionary dictionary];
+    [t setObject:[NSString stringWithFormat:@"/title/%@/", [e objectForKey:@"tconst"]] forKey:@"id"];
+    [t setObject:[e objectForKey:@"title"] forKey:@"title"];
+    [t setObject:([[e objectForKey:@"kind"] isEqual:@"tv"] ? @"tvSeries" : @"movie") forKey:@"titleType"];
+    NSNumber *y = ZuluNumber([e objectForKey:@"year"]);
+    if (y) [t setObject:y forKey:@"year"];
+    NSDictionary *pimg = [e objectForKey:@"poster"] ? TmdbImage([e objectForKey:@"poster"], 500, 750) : nil;
+    if (pimg) [t setObject:pimg forKey:@"image"];
+    if ([e objectForKey:@"rating"]) [t setObject:[e objectForKey:@"rating"] forKey:@"rating"];
+    if ([e objectForKey:@"votes"]) [t setObject:[e objectForKey:@"votes"] forKey:@"ratingCount"];
+    return t;
+}
+
 static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *info) {
     if (!body || !info) return;
+    NSDictionary *meta = MetacriticFromInfo(info);
+    if (meta) [body setObject:meta forKey:@"metacriticScore"];
+    else [body removeObjectForKey:@"metacriticScore"];
     NSMutableDictionary *base = [NSMutableDictionary dictionary];
     NSString *title = [info objectForKey:@"title"];
     if ([title isKindOfClass:[NSString class]] && [title length]) [base setObject:title forKey:@"title"];
@@ -1312,17 +1402,7 @@ static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *in
     for (NSDictionary *e in ([[info objectForKey:@"similar"] isKindOfClass:[NSArray class]]
                              ? [info objectForKey:@"similar"] : [NSArray array])) {
         if (![e isKindOfClass:[NSDictionary class]]) continue;
-        NSMutableDictionary *t = [NSMutableDictionary dictionary];
-        [t setObject:[NSString stringWithFormat:@"/title/%@/", [e objectForKey:@"tconst"]] forKey:@"id"];
-        [t setObject:[e objectForKey:@"title"] forKey:@"title"];
-        [t setObject:([[e objectForKey:@"kind"] isEqual:@"tv"] ? @"tvSeries" : @"movie") forKey:@"titleType"];
-        NSNumber *y = ZuluNumber([e objectForKey:@"year"]);
-        if (y) [t setObject:y forKey:@"year"];
-        NSDictionary *pimg = [e objectForKey:@"poster"] ? TmdbImage([e objectForKey:@"poster"], 500, 750) : nil;
-        if (pimg) [t setObject:pimg forKey:@"image"];
-        if ([e objectForKey:@"rating"]) [t setObject:[e objectForKey:@"rating"] forKey:@"rating"];
-        if ([e objectForKey:@"votes"]) [t setObject:[e objectForKey:@"votes"] forKey:@"ratingCount"];
-        [sims addObject:t];
+        [sims addObject:ZuluTitleFromSimilar(e)];
     }
     [body setObject:sims forKey:@"similarities"];
 
@@ -2287,6 +2367,38 @@ static NSString *SectionHeaderTitle(id node) {
     return SectionHeaderTitle([node objectForKey:@"items"]);
 }
 
+// The archived title layout's "Reviews & Commentary" section only links Critics
+// Reviews. The app still ships IMTitlePageUserReviewsWidget (teaser plus a tap
+// into the full list), shown when `has` names user_comments: add it on top.
+static NSMutableArray *FirstColumnItems(id node) {
+    if ([node isKindOfClass:[NSArray class]]) {
+        for (id n in (NSArray *)node) {
+            NSMutableArray *hit = FirstColumnItems(n);
+            if (hit) return hit;
+        }
+        return nil;
+    }
+    if (![node isKindOfClass:[NSDictionary class]]) return nil;
+    id items = [node objectForKey:@"items"];
+    if ([[node objectForKey:@"type"] isEqual:@"column"] && [items isKindOfClass:[NSMutableArray class]]) return items;
+    return FirstColumnItems(items);
+}
+
+static void InsertUserReviewsWidget(NSMutableArray *sections) {
+    for (id sec in sections) {
+        if (![SectionHeaderTitle(sec) isEqual:@"Reviews & Commentary"]) continue;
+        NSMutableArray *col = FirstColumnItems(sec);
+        if (!col) return;
+        for (id n in col) {
+            if ([n isKindOfClass:[NSDictionary class]] && [[n objectForKey:@"name"] isEqual:@"urev"]) return;
+        }
+        [col insertObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                           @"widget", @"type", @"IMTitlePageUserReviewsWidget", @"class",
+                           @"urev", @"name", nil] atIndex:0];
+        return;
+    }
+}
+
 static void StripOrientationGate(id node) {
     if ([node isKindOfClass:[NSArray class]]) {
         for (id n in (NSArray *)node) StripOrientationGate(n);
@@ -2321,6 +2433,7 @@ static void PruneDeadLayout(id data) {
         }];
         [(NSMutableArray *)sections removeObjectsAtIndexes:drop];
         StripOrientationGate(sections);
+        if ([page isEqualToString:@"title_page"]) InsertUserReviewsWidget(sections);
         // No Known For row is inserted: once /name/<nconst>/filmography answers
         // (4.54), the page shows the app's own Known For beside the portrait,
         // and an inserted IMNamePageKnownForWidget was a second copy (4.52-4.54).
@@ -2877,7 +2990,54 @@ static NSMutableDictionary *FetchOmdbInfo(NSString *tconst, NSString **errOut) {
     if ((v = NotAvailable([root objectForKey:@"imdbRating"]))) {
         [info setObject:[NSNumber numberWithDouble:[v doubleValue]] forKey:@"rating"];
     }
+    if ((v = NotAvailable([root objectForKey:@"Metascore"])) && [v intValue] > 0) {
+        [info setObject:[NSNumber numberWithInt:[v intValue]] forKey:@"metascore"];
+    }
     return info;
+}
+
+// TMDB user reviews in the app's IMUserComment shape (user_name, date as
+// yyyy-MM-dd, summary, text, user_rating out of 10). TMDB reviews have no
+// headline, so the summary is the review's first sentence, shortened.
+static NSString *ReviewSummary(NSString *text) {
+    NSString *t = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRange nl = [t rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]];
+    if (nl.location != NSNotFound) t = [t substringToIndex:nl.location];
+    NSRange dot = [t rangeOfString:@". "];
+    if (dot.location != NSNotFound && dot.location < 100) t = [t substringToIndex:dot.location + 1];
+    if ([t length] > 90) {
+        t = [[[t substringToIndex:87] stringByTrimmingCharactersInSet:
+              [NSCharacterSet whitespaceCharacterSet]] stringByAppendingString:@"\u2026"];
+    }
+    return t;
+}
+
+static NSArray *UserCommentsFromTmdbReviews(id results) {
+    NSMutableArray *out = [NSMutableArray array];
+    if (![results isKindOfClass:[NSArray class]]) return out;
+    for (id r in (NSArray *)results) {
+        if ([out count] >= 20) break;
+        if (![r isKindOfClass:[NSDictionary class]]) continue;
+        NSString *text = TmdbString(r, @"content");
+        if (![text length]) continue;
+        text = [text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+        text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *author = TmdbString(r, @"author");
+        NSMutableDictionary *e = [NSMutableDictionary dictionary];
+        [e setObject:([author length] ? author : @"TMDB user") forKey:@"user_name"];
+        [e setObject:text forKey:@"text"];
+        [e setObject:ReviewSummary(text) forKey:@"summary"];
+        [e setObject:@"G" forKey:@"status"];
+        NSString *created = TmdbString(r, @"created_at");
+        if ([created length] >= 10) [e setObject:[created substringToIndex:10] forKey:@"date"];
+        id details = [r objectForKey:@"author_details"];
+        id rating = [details isKindOfClass:[NSDictionary class]] ? [details objectForKey:@"rating"] : nil;
+        if ([rating isKindOfClass:[NSNumber class]] && [rating doubleValue] > 0) {
+            [e setObject:[NSNumber numberWithInt:(int)lround([rating doubleValue])] forKey:@"user_rating"];
+        }
+        [out addObject:e];
+    }
+    return out;
 }
 
 // Two requests, only on the full-credits route: find the movie from the IMDb id,
@@ -2968,7 +3128,7 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
         // resolved only if it is opened.
         [*metaOut setObject:kind forKey:@"tmdbKind"];
         NSString *detailsURL = [NSString stringWithFormat:
-                                @"https://api.themoviedb.org/3/%@/%@?append_to_response=recommendations&api_key=%@",
+                                @"https://api.themoviedb.org/3/%@/%@?append_to_response=recommendations,reviews&api_key=%@",
                                 kind, [movieId stringValue], key];
         NSData *dbody = FetchHTTPS([NSURL URLWithString:detailsURL], 8.0, NULL, NULL, NULL);
         id droot = dbody ? [NSJSONSerialization JSONObjectWithData:dbody options:0 error:NULL] : nil;
@@ -3006,6 +3166,9 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
                 }
             }
             [*metaOut setObject:similar forKey:@"similar"];
+            id revs = [[droot objectForKey:@"reviews"] isKindOfClass:[NSDictionary class]]
+                      ? [[droot objectForKey:@"reviews"] objectForKey:@"results"] : nil;
+            [*metaOut setObject:UserCommentsFromTmdbReviews(revs) forKey:@"reviews"];
         }
     }
 
@@ -3373,7 +3536,7 @@ static void MergeInfo(NSMutableDictionary *into, NSDictionary *from) {
     if (!into || !from) return;
     for (NSString *k in [NSArray arrayWithObjects:@"title", @"year", @"type", @"certificate",
                          @"plot", @"genres", @"directors", @"writers", @"stars", @"released",
-                         @"runtime", @"votes", @"rating", nil]) {
+                         @"runtime", @"votes", @"rating", @"metascore", nil]) {
         id v = [from objectForKey:k];
         if (!v) continue;
         // An empty string or array is a missing value, not a better one.
@@ -3851,6 +4014,18 @@ static NSString *ExtraRouteName(NSURLRequest *request) {
         ([path hasPrefix:@"/chart/"] || [path isEqualToString:@"/boxoffice"])) return @"chart";
     if ([host isEqualToString:@"app.imdb.com"] &&
         ([path hasPrefix:@"/auth/"] || [path hasPrefix:@"/register/"])) return @"auth";
+    // Reviews, Metacritic and your ratings.
+    if ([host isEqualToString:@"app.imdb.com"] && [path isEqualToString:@"/title/usercomments"]) return @"user-reviews";
+    if ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/title/tt"] &&
+        [path hasSuffix:@"/metacritic"]) return @"metacritic";
+    if ([host isEqualToString:@"app.imdb.com"] && [path hasPrefix:@"/title/tt"] &&
+        [[path pathComponents] count] >= 4 &&
+        [[[path pathComponents] objectAtIndex:3] isEqualToString:@"rating"]) return @"rating";
+    if ([host isEqualToString:@"app.imdb.com"] && [path hasPrefix:@"/user/ur"] &&
+        [path hasSuffix:@"/ratings"]) return @"rating-history";
+    if ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/user/ur"] &&
+        [path hasSuffix:@"/recommendations"] &&
+        [[request.HTTPMethod uppercaseString] isEqualToString:@"GET"]) return @"recommendations";
     // What the app asks for right after a pretend sign-in: the account's lists,
     // watchlist, recommendations and the SSO cookie call. Answered as an empty
     // new account; a 404 here is what raised "Network Error".
@@ -3924,6 +4099,194 @@ static NSString *QueryValue(NSURLRequest *request, NSString *name) {
         }
     }
     return nil;
+}
+
+static NSData *AppEnvelope(NSDictionary *data) {
+    NSDictionary *meta = [NSDictionary dictionaryWithObjectsAndKeys:
+                          [NSNumber numberWithInt:21], @"serverTimeMs",
+                          @"imdb-revival-local", @"requestId", nil];
+    NSDictionary *root = [NSDictionary dictionaryWithObjectsAndKeys:
+                          meta, @"@meta", data, @"data", data, @"resource",
+                          [NSNumber numberWithLongLong:(long long)time(NULL) + 3600], @"exp", nil];
+    return [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
+}
+
+static NSInteger QueryInt(NSURLRequest *request, NSString *name, NSInteger fallback) {
+    NSString *v = QueryValue(request, name);
+    return [v length] ? [v integerValue] : fallback;
+}
+
+static NSArray *PageOf(NSArray *all, NSInteger start, NSInteger limit) {
+    if (start < 0) start = 0;
+    if (limit <= 0) limit = 25;
+    if ((NSUInteger)start >= [all count]) return [NSArray array];
+    NSUInteger n = MIN((NSUInteger)limit, [all count] - (NSUInteger)start);
+    return [all subarrayWithRange:NSMakeRange((NSUInteger)start, n)];
+}
+
+// app.imdb.com/title/usercomments?tconst=&start=&limit= (data.user_comments).
+static NSData *UserReviewsBody(NSURLRequest *request, NSString **errOut) {
+    NSString *tconst = RealTconstFor(QueryValue(request, @"tconst"));
+    NSDictionary *info = tconst ? FetchTitleInfo(tconst, NULL, errOut) : nil;
+    NSArray *all = [[info objectForKey:@"reviews"] isKindOfClass:[NSArray class]]
+                   ? [info objectForKey:@"reviews"] : [NSArray array];
+    NSInteger start = QueryInt(request, @"start", 0), limit = QueryInt(request, @"limit", 25);
+    return AppEnvelope([NSDictionary dictionaryWithObjectsAndKeys:
+                        PageOf(all, start, limit), @"user_comments",
+                        [NSNumber numberWithUnsignedInteger:[all count]], @"total",
+                        [NSNumber numberWithInteger:start], @"start",
+                        [NSNumber numberWithInteger:limit], @"limit", nil]);
+}
+
+// api.imdbws.com/title/<tt>/metacritic: the Metacritic page and the score
+// resource. Both read `resource`; the fields also sit at the top.
+static NSData *MetacriticBody(NSURLRequest *request, NSString **errOut) {
+    NSArray *parts = [request.URL.path pathComponents];
+    NSString *tconst = RealTconstFor([parts count] > 2 ? [parts objectAtIndex:2] : nil);
+    NSDictionary *info = tconst ? FetchTitleInfo(tconst, NULL, errOut) : nil;
+    NSDictionary *meta = info ? MetacriticFromInfo(info) : nil;
+    if (!meta) return nil;
+    NSMutableDictionary *root = [NSMutableDictionary dictionaryWithDictionary:meta];
+    [root setObject:meta forKey:@"resource"];
+    return [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
+}
+
+static NSString *FormValue(NSData *body, NSString *name) {
+    NSString *s = body ? [[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] autorelease] : nil;
+    NSString *prefix = [name stringByAppendingString:@"="];
+    for (NSString *pair in [s componentsSeparatedByString:@"&"]) {
+        if ([pair hasPrefix:prefix]) return [pair substringFromIndex:[prefix length]];
+    }
+    return nil;
+}
+
+// app.imdb.com/title/<tt>/rating[/<uconst>]: POST rates, DELETE unrates, GET
+// reads. Kept in the device's ratings store with the title's name and poster,
+// so Your Ratings can list it without asking anyone.
+static NSData *RatingBody(NSURLRequest *request, NSString **errOut) {
+    NSArray *parts = [request.URL.path pathComponents];
+    NSString *asked = ([parts count] > 2) ? [parts objectAtIndex:2] : nil;
+    NSString *tconst = RealTconstFor(asked);
+    if (![tconst length]) tconst = asked;
+    NSString *method = [request.HTTPMethod uppercaseString];
+    if ([method isEqualToString:@"POST"]) {
+        NSString *v = FormValue(request.HTTPBody, @"user_rating");
+        if (![v length]) v = QueryValue(request, @"user_rating");
+        NSInteger rating = [v integerValue];
+        if (rating < 1 || rating > 10) {
+            if (errOut) *errOut = @"no user_rating";
+            return nil;
+        }
+        NSDictionary *info = FetchTitleInfo(tconst, NULL, NULL);
+        NSMutableDictionary *e = [NSMutableDictionary dictionary];
+        [e setObject:tconst forKey:@"tconst"];
+        for (NSString *k in [NSArray arrayWithObjects:@"title", @"year", @"type", @"rating", nil]) {
+            if ([info objectForKey:k]) [e setObject:[info objectForKey:k] forKey:k];
+        }
+        if ([info objectForKey:@"votes"]) [e setObject:[info objectForKey:@"votes"] forKey:@"num_votes"];
+        NSDictionary *img = info ? PosterImageFromInfo(info) : nil;
+        if (img) [e setObject:img forKey:@"image"];
+        [e setObject:[NSNumber numberWithInteger:rating] forKey:@"user_rating"];
+        NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
+        [f setLocale:[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease]];
+        [f setDateFormat:@"yyyy-MM-dd'T'HH:mm:ss"];
+        [e setObject:[f stringFromDate:[NSDate date]] forKey:@"rating_date"];
+        SetRatingEntry(tconst, e);
+    } else if ([method isEqualToString:@"DELETE"]) {
+        SetRatingEntry(tconst, nil);
+    }
+    NSDictionary *mine = RatingEntry(tconst);
+    NSMutableDictionary *data = [NSMutableDictionary dictionary];
+    [data setObject:tconst forKey:@"tconst"];
+    if ([mine objectForKey:@"user_rating"]) [data setObject:[mine objectForKey:@"user_rating"] forKey:@"user_rating"];
+    return AppEnvelope(data);
+}
+
+// app.imdb.com/user/<uconst>/ratings?start=&limit=&sort=[&user_rating=N]
+// (IMUserRatingHistoryAppResponse: data.user_ratings of IMAppTitle).
+static NSData *RatingHistoryBody(NSURLRequest *request) {
+    NSString *sort = QueryValue(request, @"sort");
+    if (![sort length]) sort = @"rating_date desc";
+    NSInteger only = QueryInt(request, @"user_rating", 0);
+    NSMutableArray *all = [NSMutableArray array];
+    for (NSDictionary *e in AllRatingEntries()) {
+        if (only && [[e objectForKey:@"user_rating"] integerValue] != only) continue;
+        [all addObject:e];
+    }
+    BOOL byRating = [sort hasPrefix:@"user_rating"];
+    BOOL asc = [sort rangeOfString:@"asc"].location != NSNotFound;
+    [all sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSComparisonResult r = NSOrderedSame;
+        if (byRating) r = [[a objectForKey:@"user_rating"] compare:[b objectForKey:@"user_rating"]];
+        if (r == NSOrderedSame) r = [[a objectForKey:@"rating_date"] compare:[b objectForKey:@"rating_date"]];
+        return asc ? r : (NSComparisonResult)(-r);
+    }];
+    NSInteger start = QueryInt(request, @"start", 0), limit = QueryInt(request, @"limit", 25);
+    return AppEnvelope([NSDictionary dictionaryWithObjectsAndKeys:
+                        PageOf(all, start, limit), @"user_ratings",
+                        [NSNumber numberWithUnsignedInteger:[all count]], @"total",
+                        [NSNumber numberWithInteger:start], @"start",
+                        [NSNumber numberWithInteger:limit], @"limit",
+                        sort, @"sort", @"ur00000001", @"user_uconst", nil]);
+}
+
+// api.imdbws.com/user/<uconst>/recommendations (IMRecommendationsResponse:
+// resource.recommendations of IMRecTitle {title, reasons, score, imdbRating}).
+// Built from TMDB's recommendations for the films you rated 7 or higher, most
+// recent first; titles that several of them point to rank first.
+static NSData *RecommendationsBody(void) {
+    NSMutableArray *liked = [NSMutableArray array];
+    NSMutableSet *rated = [NSMutableSet set];
+    for (NSDictionary *e in AllRatingEntries()) {
+        NSString *t = [e objectForKey:@"title"];
+        if ([t isKindOfClass:[NSString class]]) [rated addObject:[t lowercaseString]];
+        if ([[e objectForKey:@"user_rating"] integerValue] >= 7) [liked addObject:e];
+    }
+    [liked sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [[b objectForKey:@"rating_date"] compare:[a objectForKey:@"rating_date"]];
+    }];
+    NSMutableDictionary *byId = [NSMutableDictionary dictionary];
+    NSMutableArray *order = [NSMutableArray array];
+    NSUInteger seeds = 0;
+    for (NSDictionary *seed in liked) {
+        if (seeds++ >= 6) break;
+        NSDictionary *info = FetchTitleInfo([seed objectForKey:@"tconst"], NULL, NULL);
+        NSArray *similar = [info objectForKey:@"similar"];
+        if (![similar isKindOfClass:[NSArray class]]) continue;
+        NSDictionary *reason = [NSDictionary dictionaryWithObjectsAndKeys:
+                                [NSString stringWithFormat:@"/title/%@/", [seed objectForKey:@"tconst"]], @"id",
+                                ([seed objectForKey:@"title"] ? [seed objectForKey:@"title"] : @""), @"title", nil];
+        for (NSDictionary *e in similar) {
+            NSString *tid = [e objectForKey:@"tconst"];
+            NSString *name = [[e objectForKey:@"title"] lowercaseString];
+            if (![tid length] || (name && [rated containsObject:name])) continue;
+            NSMutableDictionary *rec = [byId objectForKey:tid];
+            if (!rec) {
+                rec = [NSMutableDictionary dictionary];
+                NSMutableDictionary *t = ZuluTitleFromSimilar(e);
+                [rec setObject:t forKey:@"title"];
+                [rec setObject:[NSMutableArray array] forKey:@"reasons"];
+                [rec setObject:[NSNumber numberWithInt:0] forKey:@"score"];
+                NSMutableDictionary *ir = [NSMutableDictionary dictionary];
+                if ([t objectForKey:@"rating"]) [ir setObject:[t objectForKey:@"rating"] forKey:@"rating"];
+                if ([t objectForKey:@"ratingCount"]) [ir setObject:[t objectForKey:@"ratingCount"] forKey:@"ratingCount"];
+                [rec setObject:ir forKey:@"imdbRating"];
+                [byId setObject:rec forKey:tid];
+                [order addObject:rec];
+            }
+            [[rec objectForKey:@"reasons"] addObject:reason];
+            [rec setObject:[NSNumber numberWithInt:[[rec objectForKey:@"score"] intValue] + 1] forKey:@"score"];
+        }
+    }
+    // Stable: equal scores keep TMDB's own order.
+    NSArray *ranked = [order sortedArrayWithOptions:NSSortStable
+                                    usingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [[b objectForKey:@"score"] compare:[a objectForKey:@"score"]];
+    }];
+    if ([ranked count] > 24) ranked = [ranked subarrayWithRange:NSMakeRange(0, 24)];
+    NSDictionary *res = [NSDictionary dictionaryWithObjectsAndKeys:
+                         ranked, @"recommendations", @"ur00000001", @"user_uconst", nil];
+    return AppEnvelope(res);
 }
 
 static NSData *ImageListBody(NSURLRequest *request, NSString **errOut) {
@@ -4767,6 +5130,11 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         else if ([route isEqualToString:@"chart"]) body = ChartBody(request, &err);
         else if ([route isEqualToString:@"auth"]) body = AuthBody(request);
         else if ([route isEqualToString:@"user-empty"]) body = UserEmptyBody();
+        else if ([route isEqualToString:@"user-reviews"]) body = UserReviewsBody(request, &err);
+        else if ([route isEqualToString:@"metacritic"]) body = MetacriticBody(request, &err);
+        else if ([route isEqualToString:@"rating"]) body = RatingBody(request, &err);
+        else if ([route isEqualToString:@"rating-history"]) body = RatingHistoryBody(request);
+        else if ([route isEqualToString:@"recommendations"]) body = RecommendationsBody();
     } @catch (NSException *e) {
         LogException(@"extraServe", e);
         body = nil;
@@ -5819,6 +6187,98 @@ static id PlotValueFromHalves(id object, NSString *selectorName) {
         [section setFooterTitle:[NSString stringWithFormat:
             @"IMDb Revival %@ \u00b7 made with \u2665 by kerthmfy", kBuildTag]];
     }
+}
+%end
+
+// Metascore: OMDb has the score but not the critic count. Show the box on the
+// score alone, and while it draws, say "on Metacritic" instead of
+// "0 critic reviews".
+@interface NSObject (IMRevivalMetascore)
+- (id)metacriticInfo;
+- (id)score;
+- (id)reviewCount;
+@end
+
+static BOOL gMetascoreNoCount = NO;
+
+%hook IMTitlePageMetascoreWidget
++ (BOOL)shouldShowWidgetWithData:(id)data widgetArgs:(id)args {
+    BOOL shown = %orig;
+    if (shown) return YES;
+    id info = [data respondsToSelector:@selector(metacriticInfo)] ? [data metacriticInfo] : nil;
+    return [info respondsToSelector:@selector(score)] && [[info score] integerValue] > 0;
+}
+
+- (void)setWidgetData:(id)data {
+    id info = [data respondsToSelector:@selector(metacriticInfo)] ? [data metacriticInfo] : nil;
+    gMetascoreNoCount = [info respondsToSelector:@selector(reviewCount)] && [[info reviewCount] integerValue] == 0;
+    %orig;
+    gMetascoreNoCount = NO;
+}
+
+- (id)accessibilityLabel {
+    gMetascoreNoCount = YES;
+    id r = %orig;
+    gMetascoreNoCount = NO;
+    return r;
+}
+%end
+
+// The widget's second line is built through RichTextBlockBuilder; while the
+// Metascore box draws without a critic count, "0 critic reviews" becomes
+// "on Metacritic". (The app's GetLocalizedString does not go through NSBundle
+// for every key, so the text itself is the reliable place.)
+static NSString *MetascoreLine(NSString *text) {
+    if (gMetascoreNoCount && [text isKindOfClass:[NSString class]] &&
+        [text rangeOfString:@"critic review"].location != NSNotFound) return @"on Metacritic";
+    return text;
+}
+
+%hook RichTextBlockBuilder
+- (id)appendText:(NSString *)text fontPoints:(float)points bold:(BOOL)bold color:(id)color {
+    return %orig(MetascoreLine(text), points, bold, color);
+}
+- (id)appendText:(NSString *)text size:(int)size bold:(BOOL)bold color:(id)color {
+    return %orig(MetascoreLine(text), size, bold, color);
+}
+%end
+
+
+// "Share my rating" posted to the Twitter and Facebook accounts iOS 6 knew;
+// both are gone. Hide the switch and its label on the rating screen and never
+// open the share sheet after saving.
+// The switch sits inside a container, so search the whole tree; its label is
+// the rich-text view beside it in the same container.
+static void HideShareRow(UIView *root) {
+    for (UIView *v in [root subviews]) {
+        if ([v isKindOfClass:[UISwitch class]]) {
+            [v setHidden:YES];
+            for (UIView *sib in [[v superview] subviews]) {
+                CGRect a = [sib frame], b = [v frame];
+                if (sib != v && [sib respondsToSelector:@selector(textBlock)] &&
+                    a.origin.y + a.size.height > b.origin.y &&
+                    a.origin.y < b.origin.y + b.size.height) [sib setHidden:YES];
+            }
+        } else {
+            HideShareRow(v);
+        }
+    }
+}
+
+%hook TitleRatingController
+- (void)viewDidLoad {
+    %orig;
+    HideShareRow([(UIViewController *)self view]);
+}
+- (void)resizeSubviews {
+    %orig;
+    HideShareRow([(UIViewController *)self view]);
+}
+%end
+
+%hook PreferencesManager
+- (BOOL)shareTitleRatings {
+    return NO;
 }
 %end
 
