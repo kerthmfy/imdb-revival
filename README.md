@@ -31,18 +31,17 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
   - Box Office and Popular TV;
   - Your History.
 - **Your account**:
-  - **Sign in** with any email and password. The account is local to the app: nothing is sent
-    anywhere.
+  - **Sign in** with any email and password so all the features will work (such as watchlist, check-ins etc). nothing is sent
+    anywhere and is locally saved to your device so just do it.
   - **Rate titles**. Your rating shows on the title page and in **Your Ratings**. Ratings are
     stored on the device, and sent to Simkl if you connect it.
   - **Recommended for you** on the home screen, built from the titles you rated 7 or higher.
-  - **Letterboxd**: enter your Letterboxd username in Settings and the star ratings and reviews
+  - **Letterboxd integration**: enter your Letterboxd username in Settings and the star ratings and reviews
     from your public diary (the latest ~50 entries) are imported each time IMDb opens.
-    ★★★★½ becomes 9/10, and your review shows first under User Reviews. Nothing is sent to
-    Letterboxd.
+    Nothing is sent to Letterboxd and uses public rss links of your username.
   - **Watchlist**: add and remove titles; the Watchlist screen lists them newest first.
   - **Check In** (a title's share button > Check In > Just Check In) adds the film or episode to
-    **Your Check-Ins**.
+    **Your Check-Ins** (its basically an **already watched** feature and will be sent to simkl for sync)
   - **Simkl**: ratings, the watchlist and what you watched sync both ways. Ratings you make or remove in IMDb
     are sent to Simkl, and your Simkl ratings for films and shows come into Your Ratings each
     time IMDb opens. The watchlist mirrors Simkl's Plan to Watch. Your Check-Ins shows your
@@ -51,7 +50,7 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
     nothing, and a film you have already watched counts again only with Simkl's rewatch feature
     (PRO/VIP). Episode ratings stay on the device. See [Connecting Simkl](#connecting-simkl).
 - **Region**: certificates, release dates, where to watch, Coming Soon and In Theaters follow
-  the country chosen in Settings (about 40 countries, or Automatic).
+  the country chosen in Settings.
 - **Speed**: posters and photos you have seen are kept on the device (up to 40 MB), and
   Coming Soon titles are looked up in the background so they open instantly.
 
@@ -59,27 +58,22 @@ Tapping any poster or person opens its page, so you can browse from title to act
 
 ## What doesn't
 
-- **Real IMDb accounts**: IMDb's account system for this app is gone, so sign-in is local
-  only and nothing syncs with imdb.com.
+- **Real IMDb accounts**: IMDb's account system for this app is straight dead and i will not deep dive into it because i don't even use IMDB at the first place lol. so sign-in is local only and nothing syncs with imdb.com.
 - **Custom lists**: these are not saved yet.
 - **Sharing ratings**: the "Share my rating" option is removed.
-- **Metacritic critic reviews**: only the Metascore is shown, without critic counts or links.
-- **Trailers**: the old video host no longer serves them.
-- **Showtimes**: there is no free source, so the menu entries are removed.
-- **News, trivia, quotes, goofs**: there is no free source, so these sections stay hidden.
+- **Trailers**: the old video host no longer serves them. but might still try to make it work in the future
+- **News, trivia, quotes, goofs**: there is no free source, so these sections were hidden.
 - **Message boards, DVD & Blu-ray, Episode Recaps, On Tonight, Photo Galleries, Best Picture
-  Winners, featured lists**: their sources are gone, so the iPhone menus no longer list them.
+  Winners, featured lists**: their sources are gone, so the iPhone menus no longer list them and I removed it.
 - **Born Today and Birthdays**: TMDB cannot look people up by birthday, so these are removed.
 - **Box Office dollar figures**: TMDB does not publish weekend grosses, so only the films are shown.
-- **First launch**: the home page's top rows start empty and fill in by themselves once the
-  live lists have loaded (up to about a minute the first time).
 
 ## Requirements
 
-- A jailbroken device on **iOS 6**. Tested on an **iPad** and an **iPhone 4S**, both on
+- A jailbroken device on **iOS 6**. Tested on an **iPad 2** and an **iPhone 4S**, both on
   iOS 6.1.3.
-- The **IMDb 3.4.2** app, you can search one up or use veteris.
-- These packages from Cydia:
+- The **IMDb 3.4.2** app, you can search the ipa at archive.org one up or use veteris.
+- Packages from Cydia:
   - **Mobile Substrate**;
   - **PreferenceLoader**;
   - **TLSFix** (`com.skyglow.tlsfix`), which lets iOS 6 talk to modern secure servers.
@@ -95,7 +89,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
    dpkg -i com.kerth.imdbrevival_1.8.1_iphoneos-arm.deb
    ```
 3. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
-4. Close IMDb completely (double-press Home, swipe it away), then open it again.
+4. Fully close IMDb completely, then open it again.
 
 ## Settings
 
@@ -113,22 +107,6 @@ Tapping any poster or person opens its page, so you can browse from title to act
 
 Changes take effect the next time IMDb is opened.
 
-The key fields accept paste, which is easier than typing a 32-character key on the device.
-Text or email the key to yourself, or open the key page in the device's Safari, then copy it.
-On a jailbroken device with OpenSSH you can also set both keys from a computer:
-
-```sh
-ssh root@<device-ip> 'cat > /Library/IMDbRevival/keys.plist' <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>OMDbAPIKey</key><string>your-omdb-key</string>
-  <key>TMDBAPIKey</key><string>your-tmdb-key</string>
-</dict></plist>
-PLIST
-```
-
-Keys typed in Settings win over this file.
 
 ### Connecting Simkl
 
