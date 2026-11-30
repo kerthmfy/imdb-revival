@@ -85,7 +85,8 @@ Tapping any poster or person opens its page, so you can browse from title to act
 
 1. Install IMDb Revival from Cydia: **Sources → Edit → Add**, enter
    `https://kerthmfy.github.io/repo/`, then find **IMDb Revival** in that source.
-   Cydia installs Mobile Substrate, PreferenceLoader and TLSFix with it if they are missing.
+   It needs Mobile Substrate, PreferenceLoader and TLSFix (see Requirements); Cydia adds them
+   with it when a source you have added provides them.
 
    Or download the `.deb` from the [releases](https://github.com/kerthmfy/imdb-revival/releases)
    (or build it, see below), copy it to the device and install it:
