@@ -40,9 +40,11 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
     from your public diary (the latest ~50 entries) are imported each time IMDb opens.
     ★★★★½ becomes 9/10, and your review shows first under User Reviews. Nothing is sent to
     Letterboxd.
-  - **Simkl**: ratings sync both ways. Ratings you make or remove in IMDb are sent to Simkl,
-    and your Simkl ratings for films and shows come into Your Ratings each time IMDb opens.
-    Episode ratings stay on the device. See [Connecting Simkl](#connecting-simkl).
+  - **Watchlist**: add and remove titles; the Watchlist screen lists them newest first.
+  - **Simkl**: ratings and the watchlist sync both ways. Ratings you make or remove in IMDb
+    are sent to Simkl, and your Simkl ratings for films and shows come into Your Ratings each
+    time IMDb opens. The watchlist mirrors Simkl's Plan to Watch. Episode ratings stay on the
+    device. See [Connecting Simkl](#connecting-simkl).
 - **Region**: certificates, release dates, where to watch, Coming Soon and In Theaters follow
   the country chosen in Settings (about 40 countries, or Automatic).
 - **Speed**: posters and photos you have seen are kept on the device (up to 40 MB), and
@@ -54,7 +56,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
 
 - **Real IMDb accounts**: IMDb's account system for this app is gone, so sign-in is local
   only and nothing syncs with imdb.com.
-- **Watchlist, lists, check-ins**: these are not saved yet, and do not sync with Simkl.
+- **Lists, check-ins**: these are not saved yet.
 - **Sharing ratings**: the "Share my rating" option is removed.
 - **Metacritic critic reviews**: only the Metascore is shown, without critic counts or links.
 - **Trailers**: the old video host no longer serves them.
@@ -95,7 +97,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
 | Show where to watch | the Watch Now bar on title banners |
 | Keep images on device | saves posters and photos (up to 40 MB); off deletes them |
 | Letterboxd username | imports the star ratings from your public Letterboxd diary |
-| Sync service | None or Simkl. None disconnects Simkl and removes its ratings from the device. |
+| Sync service | None or Simkl. None disconnects Simkl and removes its ratings and watchlist titles from the device. |
 | Simkl Client ID | the Client ID of your own Simkl app (see below) |
 | Logging | writes every request to the app's `Documents/imdb-probe.jsonl` for debugging. Leave it off: the file grows without limit. |
 
@@ -109,8 +111,10 @@ Changes take effect the next time IMDb is opened.
 3. Open IMDb. An alert shows a code. Enter it at [simkl.com/pin](https://simkl.com/pin) on
    any device, and the alert closes by itself.
 
-The first sync imports up to 100 new titles each time IMDb opens, newest ratings first, so a
-large library takes a few launches. Changed and removed ratings apply right away.
+The first sync imports up to 100 new rated titles and 300 new watchlist titles each time IMDb
+opens, newest first, so a large library takes a few launches. Changes and removals apply right
+away. Removing a title from the watchlist in IMDb removes it from Simkl only while it is still
+in Plan to Watch there, so a title you have since watched or rated keeps its history.
 
 ## How it works
 
