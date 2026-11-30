@@ -26,9 +26,10 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"1.0.10"
+#define kBuildTag @"1.2.3"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <objc/runtime.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
@@ -277,13 +278,14 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut, NSMutable
 // 3 = cast entries carry `tmdbId` (4.50), 4 = adds `tmdbKind`, `tagline` and
 // `similar` from the details request (4.51). An entry below the current value
 // is refetched once.
-#define kTmdbMetaVersion 5
+#define kTmdbMetaVersion 6
 #define kTmdbStillsMax 12
 #define kHeroImagesMax 5
 static NSString *TitleInfoSource(void);
 static NSData *FetchHTTPS(NSURL *url, NSTimeInterval timeout, NSInteger *statusOut,
                           NSString **ctypeOut, NSString **errOut);
 static NSString *APIKey(NSString *name);
+static NSString *Region(void);
 static NSString *TmdbString(id root, NSString *key);
 static NSDictionary *TmdbImage(NSString *file, NSInteger width, NSInteger height);
 static NSArray *UpcomingMovies(void);
@@ -961,7 +963,8 @@ static NSDictionary *CachedTitleInfo(NSString *tconst) {
         // blank Overview and a poster in the banner for 30 days. Same lesson as
         // the home cache in 4.40: a cache fresher than the code that fills it is
         // stale.
-        BOOL oldShape = ([[raw objectForKey:@"tmdbMeta"] intValue] < kTmdbMetaVersion);
+        BOOL oldShape = ([[raw objectForKey:@"tmdbMeta"] intValue] < kTmdbMetaVersion) ||
+                        ![[raw objectForKey:@"tmdbRegion"] isEqual:Region()];
         if (oldShape ||
             ([stamp respondsToSelector:@selector(longLongValue)] &&
              (long long)time(NULL) - [stamp longLongValue] > kTitleInfoTTL)) {
@@ -1164,6 +1167,16 @@ static NSArray *AllRatingEntries(void) {
 // poster. Everything else in the fixture would be Fight Club's plot, quote and
 // reviews under another film's name, so those keys are emptied rather than
 // kept. `has` gates whole widgets, so it is emptied with them.
+// The region's own rating, else OMDb's US one only when the region is the US:
+// a US "PG-13" on a Philippine page reads as an MTRCB rating, so it is left out.
+static NSString *CertificateFor(NSDictionary *info) {
+    NSString *c = [info objectForKey:@"regionCert"];
+    if ([c isKindOfClass:[NSString class]] && [c length]) return c;
+    if (![[info objectForKey:@"tmdbRegion"] isEqual:@"US"] && [info objectForKey:@"tmdbRegion"]) return nil;
+    c = [info objectForKey:@"certificate"];
+    return ([c isKindOfClass:[NSString class]] && [c length] && ![c isEqualToString:@"N/A"]) ? c : nil;
+}
+
 static void ApplyTitleInfoToTitleData(NSMutableDictionary *d, NSDictionary *info) {
     if (!d || !info) return;
     // Written unconditionally: when the page is answered for its tconst alone,
@@ -1252,8 +1265,8 @@ static void ApplyTitleInfoToTitleData(NSMutableDictionary *d, NSDictionary *info
                                                  forKey:@"time"]
               forKey:@"runtime"];
     }
-    NSString *cert = [info objectForKey:@"certificate"];
-    if ([cert isKindOfClass:[NSString class]] && [cert length]) {
+    NSString *cert = CertificateFor(info);
+    if (cert) {
         [d setObject:[NSDictionary dictionaryWithObjectsAndKeys:
                       cert, @"certificate", @"", @"attr", nil] forKey:@"certificate"];
     }
@@ -1377,7 +1390,9 @@ static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *in
     // Storyline and Details (IMGenre, IMTitleRelease, IMTitleRuntime, IMCertificate).
     NSArray *genres = [info objectForKey:@"genres"];
     if ([genres isKindOfClass:[NSArray class]] && [genres count]) [body setObject:genres forKey:@"genres"];
-    NSString *isoDate = ISODateFromOmdb([info objectForKey:@"released"]);
+    NSString *rel = [info objectForKey:@"released"];
+    NSString *isoDate = ([rel isKindOfClass:[NSString class]] && [rel length] == 10 && [rel characterAtIndex:4] == '-')
+                        ? rel : ISODateFromOmdb(rel);
     if (isoDate) {
         [body setObject:[NSDictionary dictionaryWithObjectsAndKeys:isoDate, @"date", nil] forKey:@"release"];
     }
@@ -1386,8 +1401,8 @@ static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *in
                          [NSDictionary dictionaryWithObject:runtime forKey:@"timeMinutes"]]
                  forKey:@"runningTimes"];
     }
-    NSString *cert = [info objectForKey:@"certificate"];
-    if ([cert isKindOfClass:[NSString class]] && [cert length] && ![cert isEqualToString:@"N/A"]) {
+    NSString *cert = CertificateFor(info);
+    if (cert) {
         [body setObject:[NSDictionary dictionaryWithObjectsAndKeys:
                          cert, @"certificate", cert, @"rating", @"", @"attr", nil] forKey:@"certificate"];
     }
@@ -1614,6 +1629,37 @@ static NSString *LastTitleTconstIfFresh(void) {
     NSString *t = fresh ? [gLastTitleTconst retain] : nil;
     [gTitleInfoLock unlock];
     return [t autorelease];
+}
+
+// Where to watch, by the id the page was opened with (real or synthetic), for
+// the Watch Now box. Filled when a title route is served, so the widget never
+// touches the network on the main thread.
+static NSMutableDictionary *gProviders = nil;
+
+static void RememberProviders(NSString *asked, NSString *real, NSDictionary *info) {
+    NSArray *names = [info objectForKey:@"providers"];
+    @synchronized([NSMutableDictionary class]) {
+        if (!gProviders) gProviders = [[NSMutableDictionary alloc] init];
+        for (NSString *t in [NSArray arrayWithObjects:(asked ? asked : @""), (real ? real : @""), nil]) {
+            if (![t length]) continue;
+            if ([names isKindOfClass:[NSArray class]] && [names count]) [gProviders setObject:names forKey:t];
+            else [gProviders removeObjectForKey:t];
+        }
+    }
+}
+
+// "on Netflix", "on Netflix & Prime Video", "on Netflix, Prime Video & 2 more".
+static NSString *ProvidersLine(id title) {
+    NSString *t = [title respondsToSelector:@selector(identifier)] ? [title performSelector:@selector(identifier)] : nil;
+    if (![t isKindOfClass:[NSString class]]) return nil;
+    NSArray *names = nil;
+    @synchronized([NSMutableDictionary class]) { names = [[[gProviders objectForKey:t] retain] autorelease]; }
+    NSUInteger n = [names count];
+    if (!n) return nil;
+    if (n == 1) return [NSString stringWithFormat:@"on %@", [names objectAtIndex:0]];
+    if (n == 2) return [NSString stringWithFormat:@"on %@ & %@", [names objectAtIndex:0], [names objectAtIndex:1]];
+    if (n == 3) return [NSString stringWithFormat:@"on %@, %@ & %@", [names objectAtIndex:0], [names objectAtIndex:1], [names objectAtIndex:2]];
+    return [NSString stringWithFormat:@"on %@, %@ & %lu more", [names objectAtIndex:0], [names objectAtIndex:1], (unsigned long)(n - 2)];
 }
 
 // One credit, in the shape shim/build-fullcredits.py emits: IMCredit reads
@@ -1979,6 +2025,89 @@ static void ImageCachePut(NSString *key, NSData *body, NSString *ctype) {
     [gImgCacheLock unlock];
 }
 
+// Images on disk: Library/Caches/imdb-revival-images/<md5 of live URL>. Posters
+// and stills never change at a given URL, so nothing expires; the folder is
+// trimmed once per launch to kImgDiskCap, oldest first. Kept apart from
+// URLCache, which every build bump empties. Settings > Keep images on device
+// (KeepImages, default on); switching it off deletes the folder.
+static const unsigned long long kImgDiskCap = 40ULL * 1024 * 1024;
+static const unsigned long long kImgDiskTrimTo = 30ULL * 1024 * 1024;
+
+static NSString *ImageDiskDir(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/imdb-revival-images"];
+}
+
+static NSDictionary *RevivalSettings(void);
+
+static BOOL ImageDiskEnabled(void) {
+    id v = [RevivalSettings() objectForKey:@"KeepImages"];
+    return v ? [v boolValue] : YES;
+}
+
+static NSString *ImageDiskPath(NSString *key) {
+    const char *u = [key UTF8String];
+    unsigned char md[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(u, (CC_LONG)strlen(u), md);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", md[i]];
+    return [ImageDiskDir() stringByAppendingPathComponent:hex];
+}
+
+static NSData *ImageDiskGet(NSString *key, NSString **ctypeOut) {
+    if (!key || !ImageDiskEnabled()) return nil;
+    NSData *body = [NSData dataWithContentsOfFile:ImageDiskPath(key)];
+    if ([body length] < 4) return nil;
+    const unsigned char *b = (const unsigned char *)[body bytes];
+    if (ctypeOut) *ctypeOut = (b[0] == 0x89 && b[1] == 'P') ? @"image/png" : @"image/jpeg";
+    return body;
+}
+
+static void ImageDiskPut(NSString *key, NSData *body) {
+    if (!key || ![body length] || [body length] > 1024 * 1024 || !ImageDiskEnabled()) return;
+    NSFileManager *fm = [[[NSFileManager alloc] init] autorelease];
+    [fm createDirectoryAtPath:ImageDiskDir() withIntermediateDirectories:YES attributes:nil error:NULL];
+    [body writeToFile:ImageDiskPath(key) atomically:YES];
+}
+
+// Once per launch, in the background: over the cap, delete the oldest files
+// until under kImgDiskTrimTo.
+static void TrimImageDisk(void) {
+    NSFileManager *fm = [[[NSFileManager alloc] init] autorelease];
+    NSString *dir = ImageDiskDir();
+    if (!ImageDiskEnabled()) {
+        [fm removeItemAtPath:dir error:NULL];
+        return;
+    }
+    NSMutableArray *files = [NSMutableArray array];
+    unsigned long long total = 0;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:NULL]) {
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        NSDictionary *a = [fm attributesOfItemAtPath:path error:NULL];
+        if (!a) continue;
+        total += [a fileSize];
+        [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:path, @"path",
+                          [a fileModificationDate], @"date",
+                          [NSNumber numberWithUnsignedLongLong:[a fileSize]], @"size", nil]];
+    }
+    NSUInteger removed = 0;
+    if (total > kImgDiskCap) {
+        [files sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [[a objectForKey:@"date"] compare:[b objectForKey:@"date"]];
+        }];
+        for (NSDictionary *f in files) {
+            if (total <= kImgDiskTrimTo) break;
+            if ([fm removeItemAtPath:[f objectForKey:@"path"] error:NULL]) {
+                total -= [[f objectForKey:@"size"] unsignedLongLongValue];
+                removed++;
+            }
+        }
+    }
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"imagedisk", @"event", ProbeISO8601(), @"ts",
+               [NSNumber numberWithUnsignedInteger:[files count] - removed], @"files",
+               [NSNumber numberWithUnsignedLongLong:total], @"bytes",
+               [NSNumber numberWithUnsignedInteger:removed], @"removed", nil]);
+}
+
 // The Coming Soon row is its own route, not a homepage collection. Read out of
 // -[IMDbEngine comingSoon] (imp 0x2969b1, Thumb): it asks IMAppServerClient
 // -operationForPath:@"/feature/comingsoon" params:{country: comingSoonRegion}
@@ -2110,7 +2239,7 @@ static NSArray *UpcomingMovies(void) {
     if (![key length]) return nil;
 
     NSString *listURL = [NSString stringWithFormat:
-        @"https://api.themoviedb.org/3/movie/upcoming?api_key=%@&region=US", key];
+        @"https://api.themoviedb.org/3/movie/upcoming?api_key=%@&region=%@", key, Region()];
     NSData *body = FetchHTTPS([NSURL URLWithString:listURL], 8.0, NULL, NULL, NULL);
     if (!body) return nil;
     id root = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
@@ -2884,6 +3013,18 @@ static NSString *APIKey(NSString *name) {
     return v;
 }
 
+// The country for certificates, release dates, where to watch and the
+// Coming Soon / In Theaters lists. Settings > Region (Region): a two-letter
+// code, or "auto" (the default) for the device's region format.
+static NSString *Region(void) {
+    static NSString *r = nil;
+    if (r) return r;
+    NSString *v = APIKey(@"Region");
+    if (![v length] || [v isEqualToString:@"auto"]) v = [[NSLocale currentLocale] objectForKey:NSLocaleCountryCode];
+    r = [([v length] == 2 ? [v uppercaseString] : @"US") copy];
+    return r;
+}
+
 #pragma mark - OMDb / TMDB (fills what the suggestion API cannot)
 
 // "Keanu Reeves, Laurence Fishburne" -> two strings. OMDb uses the same shape.
@@ -3052,6 +3193,60 @@ static NSArray *UserCommentsFromTmdbReviews(id results) {
 // `backdrop_path` the wide still, and both come back on the same request the
 // cast row already pays for. `metaOut` hands them to the caller instead of
 // throwing them away.
+// The chosen region's slice of the details answer: certificate (MTRCB "R-13"
+// in PH), release date (first theatrical, else digital) and the streaming
+// services (flatrate, in TMDB's display order; data by JustWatch). Absent
+// values stay absent and OMDb's US ones are used.
+static void ApplyRegionalMeta(NSMutableDictionary *meta, id droot, NSString *kind) {
+    NSString *R = Region();
+    [meta setObject:R forKey:@"tmdbRegion"];
+    if ([kind isEqualToString:@"tv"]) {
+        id rows = [[droot objectForKey:@"content_ratings"] isKindOfClass:[NSDictionary class]]
+                  ? [[droot objectForKey:@"content_ratings"] objectForKey:@"results"] : nil;
+        for (id row in ([rows isKindOfClass:[NSArray class]] ? rows : nil)) {
+            if (![row isKindOfClass:[NSDictionary class]] || ![TmdbString(row, @"iso_3166_1") isEqualToString:R]) continue;
+            NSString *c = TmdbString(row, @"rating");
+            if ([c length]) [meta setObject:c forKey:@"regionCert"];
+        }
+    } else {
+        id rows = [[droot objectForKey:@"release_dates"] isKindOfClass:[NSDictionary class]]
+                  ? [[droot objectForKey:@"release_dates"] objectForKey:@"results"] : nil;
+        for (id row in ([rows isKindOfClass:[NSArray class]] ? rows : nil)) {
+            if (![row isKindOfClass:[NSDictionary class]] || ![TmdbString(row, @"iso_3166_1") isEqualToString:R]) continue;
+            id dates = [row objectForKey:@"release_dates"];
+            NSString *cert = nil, *theatrical = nil, *digital = nil;
+            for (id d in ([dates isKindOfClass:[NSArray class]] ? dates : nil)) {
+                if (![d isKindOfClass:[NSDictionary class]]) continue;
+                int type = [[d objectForKey:@"type"] intValue];
+                NSString *c = TmdbString(d, @"certification");
+                if ([c length] && (!cert || type == 3)) cert = c;
+                NSString *date = TmdbString(d, @"release_date");
+                if ([date length] < 10) continue;
+                date = [date substringToIndex:10];
+                if ((type == 2 || type == 3) && (!theatrical || [date compare:theatrical] == NSOrderedAscending)) theatrical = date;
+                if (type == 4 && (!digital || [date compare:digital] == NSOrderedAscending)) digital = date;
+            }
+            if (cert) [meta setObject:cert forKey:@"regionCert"];
+            if (theatrical || digital) [meta setObject:(theatrical ? theatrical : digital) forKey:@"regionReleased"];
+        }
+    }
+    id wp = [[droot objectForKey:@"watch/providers"] isKindOfClass:[NSDictionary class]]
+            ? [[droot objectForKey:@"watch/providers"] objectForKey:@"results"] : nil;
+    id here = [wp isKindOfClass:[NSDictionary class]] ? [wp objectForKey:R] : nil;
+    id flat = [here isKindOfClass:[NSDictionary class]] ? [here objectForKey:@"flatrate"] : nil;
+    if ([flat isKindOfClass:[NSArray class]]) {
+        NSArray *sorted = [flat sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+            return [[a objectForKey:@"display_priority"] compare:[b objectForKey:@"display_priority"]];
+        }];
+        NSMutableArray *names = [NSMutableArray array];
+        for (id p in sorted) {
+            NSString *n = [p isKindOfClass:[NSDictionary class]] ? TmdbString(p, @"provider_name") : nil;
+            if ([n length] && ![names containsObject:n]) [names addObject:n];
+        }
+        if ([names count]) [meta setObject:names forKey:@"providers"];
+    }
+}
+
 static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
                                   NSMutableDictionary **metaOut) {
     if (metaOut) *metaOut = nil;
@@ -3134,8 +3329,9 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
         // resolved only if it is opened.
         [*metaOut setObject:kind forKey:@"tmdbKind"];
         NSString *detailsURL = [NSString stringWithFormat:
-                                @"https://api.themoviedb.org/3/%@/%@?append_to_response=recommendations,reviews&api_key=%@",
-                                kind, [movieId stringValue], key];
+                                @"https://api.themoviedb.org/3/%@/%@?append_to_response=recommendations,reviews,%@,watch/providers&api_key=%@",
+                                kind, [movieId stringValue],
+                                ([kind isEqualToString:@"tv"] ? @"content_ratings" : @"release_dates"), key];
         NSData *dbody = FetchHTTPS([NSURL URLWithString:detailsURL], 8.0, NULL, NULL, NULL);
         id droot = dbody ? [NSJSONSerialization JSONObjectWithData:dbody options:0 error:NULL] : nil;
         if ([droot isKindOfClass:[NSDictionary class]]) {
@@ -3175,6 +3371,7 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
             id revs = [[droot objectForKey:@"reviews"] isKindOfClass:[NSDictionary class]]
                       ? [[droot objectForKey:@"reviews"] objectForKey:@"results"] : nil;
             [*metaOut setObject:UserCommentsFromTmdbReviews(revs) forKey:@"reviews"];
+            ApplyRegionalMeta(*metaOut, droot, kind);
         }
     }
 
@@ -3359,7 +3556,7 @@ static NSArray *LiveWideReleases(void) {
     if (![key length]) return nil;
 
     NSString *nowURL = [NSString stringWithFormat:
-        @"https://api.themoviedb.org/3/movie/now_playing?api_key=%@&region=US", key];
+        @"https://api.themoviedb.org/3/movie/now_playing?api_key=%@&region=%@", key, Region()];
     NSData *body = FetchHTTPS([NSURL URLWithString:nowURL], 8.0, NULL, NULL, NULL);
     if (!body) return nil;
     id root = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
@@ -3654,6 +3851,9 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
                 *errOut = [NSString stringWithFormat:@"%@ / %@", have, omdbErr ? omdbErr : @"no omdb"];
             }
         }
+
+        // The region's certificate and date win over OMDb's US ones.
+        if ([[info objectForKey:@"regionReleased"] length]) [info setObject:[info objectForKey:@"regionReleased"] forKey:@"released"];
 
         // Stamped so the disk entry can expire: a wrong answer must not live
         // forever just because it was written once. An answer with nothing live
@@ -4580,7 +4780,7 @@ static NSData *ChartBodyUncached(NSString *path, NSURLRequest *request, NSString
         return ChartEnvelope([NSDictionary dictionaryWithObject:list forKey:@"list"], [list count]);
     }
     if ([path isEqualToString:@"/boxoffice"]) {
-        NSArray *raw = TmdbPages(@"movie/now_playing?region=US", 1, 10);
+        NSArray *raw = TmdbPages([NSString stringWithFormat:@"movie/now_playing?region=%@", Region()], 1, 10);
         NSMutableArray *list = [NSMutableArray array];
         for (id r in raw) {
             NSDictionary *t = AppTitleFromTmdb(r, @"movie");
@@ -4661,6 +4861,51 @@ static dispatch_queue_t FetchQueue(void) {
     static dispatch_queue_t q = NULL;
     if (!q) q = dispatch_queue_create("com.imdbrevival.fetch", NULL);
     return q;
+}
+
+// Work nobody is waiting for: the Letterboxd sync, the image trim, prefetch.
+// Serial, so they run one after another and never all at once.
+static dispatch_queue_t BackgroundQueue(void) {
+    static dispatch_queue_t q = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("com.imdbrevival.background", NULL);
+        dispatch_set_target_queue(q, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0));
+    });
+    return q;
+}
+
+// Coming Soon's films, looked up before they are tapped, so their pages open
+// from the title cache. In Theaters needs none: its list is built from full
+// lookups already. Cached titles cost nothing; a page the user is opening goes
+// first (a title route ran in the last 4 s -> wait).
+static const NSUInteger kPrefetchMax = 8;
+
+static void PrefetchTitles(NSArray *tconsts) {
+    static BOOL started = NO;
+    if (started || ![tconsts count]) return;
+    started = YES;
+    NSArray *list = [tconsts copy];
+    dispatch_async(BackgroundQueue(), ^{
+        @autoreleasepool {
+            NSUInteger fetched = 0;
+            NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
+            @try {
+                for (NSString *t in list) {
+                    if (fetched >= kPrefetchMax) break;
+                    if (CachedTitleInfo(t)) continue;
+                    for (int i = 0; i < 30 && [NSDate timeIntervalSinceReferenceDate] - gLastTitleAt < 4.0; i++) sleep(1);
+                    FetchTitleInfo(t, NULL, NULL);
+                    fetched++;
+                }
+            } @catch (NSException *e) { LogException(@"prefetch", e); }
+            ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"prefetch", @"event", ProbeISO8601(), @"ts",
+                       [NSNumber numberWithUnsignedInteger:[list count]], @"titles",
+                       [NSNumber numberWithUnsignedInteger:fetched], @"fetched",
+                       [NSNumber numberWithInteger:(NSInteger)(([NSDate timeIntervalSinceReferenceDate] - t0) * 1000)], @"ms", nil]);
+            [list release];
+        }
+    });
 }
 
 #pragma mark - Letterboxd (your public diary feed -> the ratings store)
@@ -5055,9 +5300,16 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         ctype = [hit objectForKey:@"ctype"];
         status = 200;
         source = @"image-cache";
+    } else if ((body = ImageDiskGet(key, &ctype))) {
+        status = 200;
+        source = @"image-disk";
+        ImageCachePut(key, body, ctype);
     } else {
         body = FetchHTTPS(live, 8.0, &status, &ctype, &err);
-        if ([body length] && status == 200) ImageCachePut(key, body, ctype);
+        if ([body length] && status == 200) {
+            ImageCachePut(key, body, ctype);
+            ImageDiskPut(key, body);
+        }
     }
 
     if (![body length] || status != 200) {
@@ -5185,6 +5437,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         NSTimeInterval started = [NSDate timeIntervalSinceReferenceDate];
         NSArray *groups = ComingSoonGroupsFrom(UpcomingMovies());
         if ([groups count]) gComingSoonGroups = [groups retain];
+        PrefetchTitles([UpcomingMovies() valueForKey:@"tconst"]);
         ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
                    @"comingsoon_fetch", @"event",
                    [NSNumber numberWithUnsignedInteger:[groups count]], @"groups",
@@ -5358,6 +5611,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         info = m;
     }
     if (tconst) SetLastTitleTconst(tconst);
+    if (info) RememberProviders(asked, real, info);
     // An empty string here means the page is answered for its tconst alone —
     // never for the archived film.
     NSString *source = info ? TitleInfoSource() : @"blank";
@@ -5462,8 +5716,12 @@ static void PurgeStaleURLCache(void) {
     // from the app (no purged-* file has ever existed there).
     NSString *markerDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches"];
     NSString *marker = [markerDir stringByAppendingPathComponent:
-                        [@"imdb-purged-" stringByAppendingString:kBuildTag]];
+                        [NSString stringWithFormat:@"imdb-purged-%@-%@", kBuildTag, Region()]];
     if (access([marker UTF8String], F_OK) == 0) return;
+    // Lists built for another region (or an older build) go too.
+    for (NSString *f in [NSArray arrayWithObjects:@"imdb-homecache.plist", @"imdb-comingsoon.plist", nil]) {
+        [[NSFileManager defaultManager] removeItemAtPath:[markerDir stringByAppendingPathComponent:f] error:NULL];
+    }
     // CFNetwork puts an app's URLCache at Library/Caches/<bundle-id>/Cache.db,
     // not at Library/Caches/URLCache: the old path never existed, so nothing was
     // ever purged and yesterday's bodies answered taps without asking us.
@@ -5573,11 +5831,12 @@ static void PurgeStaleAppConfig(void) {
 
     // Off the fetch queue so a first import (one TMDB call per film) never
     // holds up a page; FetchHTTPS still runs one request at a time.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC),
-                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), BackgroundQueue(), ^{
         @autoreleasepool {
             @try { SyncLetterboxd(); }
             @catch (NSException *e) { LogException(@"letterboxd", e); }
+            @try { TrimImageDisk(); }
+            @catch (NSException *e) { LogException(@"imagedisk", e); }
         }
     });
 
@@ -6357,6 +6616,68 @@ static id PlotValueFromHalves(id object, NSString *selectorName) {
 
 static BOOL gMetascoreNoCount = NO;
 
+// Watch Now box over the banner: built for Amazon Instant Video, it now says
+// where the title streams in your region. The text swap is scoped to the one
+// synchronous call that builds it; the Amazon icon is hidden and a tap does
+// nothing (it would launch the Amazon app with an ASIN we do not have).
+static NSString *gWatchLine = nil;
+
+static BOOL ShowWhereToWatch(void) {
+    id v = [RevivalSettings() objectForKey:@"WhereToWatch"];
+    return v ? [v boolValue] : YES;
+}
+
+// Coming Soon's header appends "(<country>)" when the list's country differs
+// from the user's; the app fell back to "US" for any country outside its own
+// short list. The list is ours now and follows Settings > Region, and the
+// header always names it: "Coming Soon (PH)".
+%hook IMDbEngine
+- (id)comingSoonRegion { return Region(); }
+%end
+
+%hook PreferencesManager
++ (BOOL)isUserRegionDifferentThanRegion:(id)region {
+    if ([region isKindOfClass:[NSString class]] && [region isEqualToString:Region()]) return YES;
+    return %orig;
+}
+%end
+
+%hook IMTitlePageWatchAvailabilityWidget
++ (BOOL)isPrimeAvailableTitle:(id)title {
+    if (ShowWhereToWatch() && ProvidersLine(title)) return YES;
+    return %orig;
+}
++ (void)setLeftText:(id)left andRightText:(id)right forData:(id)data widgetArgs:(id)args {
+    gWatchLine = ProvidersLine(data);
+    %orig;
+    gWatchLine = nil;
+}
+- (void)setWidgetData:(id)data {
+    %orig;
+    if (ShowWhereToWatch() && ProvidersLine(data)) {
+        // The Amazon icon, and the > arrow: there is nothing to open.
+        for (NSString *sel in [NSArray arrayWithObjects:@"iconView", @"accessoryImageView", nil]) {
+            if (![self respondsToSelector:NSSelectorFromString(sel)]) continue;
+            UIView *v = [self performSelector:NSSelectorFromString(sel)];
+            if ([v isKindOfClass:[UIView class]]) {
+                [v setHidden:YES];
+                [v removeFromSuperview];
+            }
+        }
+    }
+}
+- (BOOL)widgetCanBeSelected {
+    id t = [self respondsToSelector:@selector(titleItem)] ? [self performSelector:@selector(titleItem)] : nil;
+    if (ProvidersLine(t)) return NO;
+    return %orig;
+}
+- (void)widgetWasSelected {
+    id t = [self respondsToSelector:@selector(titleItem)] ? [self performSelector:@selector(titleItem)] : nil;
+    if (ProvidersLine(t)) return;
+    %orig;
+}
+%end
+
 %hook IMTitlePageMetascoreWidget
 + (BOOL)shouldShowWidgetWithData:(id)data widgetArgs:(id)args {
     BOOL shown = %orig;
@@ -6385,6 +6706,8 @@ static BOOL gMetascoreNoCount = NO;
 // "on Metacritic". (The app's GetLocalizedString does not go through NSBundle
 // for every key, so the text itself is the reliable place.)
 static NSString *MetascoreLine(NSString *text) {
+    if (gWatchLine && [text isKindOfClass:[NSString class]] &&
+        [text rangeOfString:@"Amazon Prime Instant Video"].location != NSNotFound) return gWatchLine;
     if (gMetascoreNoCount && [text isKindOfClass:[NSString class]] &&
         [text rangeOfString:@"critic review"].location != NSNotFound) return @"on Metacritic";
     return text;

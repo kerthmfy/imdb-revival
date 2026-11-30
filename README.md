@@ -17,7 +17,10 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
   - genres, release date, runtime, certificate, tagline, Storyline;
   - a Photos row, and full-screen photos;
   - You Might Also Like;
-  - User Reviews from TMDB, and the Metascore from OMDb.
+  - User Reviews from TMDB, and the Metascore from OMDb;
+  - your region's age rating (MTRCB in the Philippines) and release date;
+  - a **Watch Now** bar on the banner naming the services the title streams on in your
+    region (can be switched off).
 - **Actor pages**: banner, portrait, biography, birth details, Known For, photos, All Filmography
 - **Genres**: tap a genre for the top 50 films in it
 - **Charts** (new side bar section):
@@ -35,6 +38,11 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
   - **Letterboxd ratings**: enter your Letterboxd username in Settings and the star ratings
     from your public diary (the latest ~50 entries) are imported each time IMDb opens.
     ★★★★½ becomes 9/10. Nothing is sent to Letterboxd.
+
+- **Region**: certificates, release dates, where to watch, Coming Soon and In Theaters follow
+  the country chosen in Settings (about 40 countries, or Automatic).
+- **Speed**: posters and photos you have seen are kept on the device (up to 40 MB), and
+  Coming Soon titles are looked up in the background so they open instantly.
 
 Tapping any poster or person opens its page, so you can browse from title to actor to title.
 
@@ -68,7 +76,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
 1. Build the package (see below), or use a release `.deb` if one is published.
 2. Copy it to the device and install it:
    ```sh
-   dpkg -i com.kerth.imdbrevival_1.0.10_iphoneos-arm.deb
+   dpkg -i com.kerth.imdbrevival_1.2.3_iphoneos-arm.deb
    ```
 3. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
 4. Close IMDb completely (double-press Home, swipe it away), then open it again.
@@ -79,6 +87,9 @@ Tapping any poster or person opens its page, so you can browse from title to act
 |---|---|
 | OMDb key | ratings, Metascore, plot, genres, runtime, certificate, release date, director, writers |
 | TMDB key | cast, photos, banners, actor pages, filmography, user reviews, recommendations, charts |
+| Region | the country for age ratings, release dates, where to watch and the home lists |
+| Show where to watch | the Watch Now bar on title banners |
+| Keep images on device | saves posters and photos (up to 40 MB); off deletes them |
 | Letterboxd username | imports the star ratings from your public Letterboxd diary |
 | Logging | writes every request to the app's `Documents/imdb-probe.jsonl` for debugging. Leave it off: the file grows without limit. |
 
@@ -135,7 +146,7 @@ The icon is drawn by `imdb-tweak/icon/make_icon.py` (needs Pillow).
 
 Movie and person data come from [TMDB](https://www.themoviedb.org) and
 [OMDb](https://www.omdbapi.com). This product uses the TMDB API but is not endorsed or certified
-by TMDB.
+by TMDB. Where-to-watch data is provided by [JustWatch](https://www.justwatch.com).
 
 Not affiliated with or endorsed by IMDb or Amazon. No app binaries are included. IMDb, the IMDb
 app and its data belong to IMDb.com, Inc. This is a hobby project to keep an app you already own

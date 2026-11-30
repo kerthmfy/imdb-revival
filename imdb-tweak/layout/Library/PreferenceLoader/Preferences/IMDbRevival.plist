@@ -34,6 +34,126 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>Region</string>
+			<key>footerText</key><string>Age ratings, release dates, where to watch, Coming Soon and In Theaters follow this country. Where to watch is the striped Watch Now bar on a title's banner. Automatic uses the iPad's Region Format. Relaunch IMDb after changing it.</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSLinkListCell</string>
+			<key>detail</key><string>PSListItemsController</string>
+			<key>label</key><string>Region</string>
+			<key>key</key><string>Region</string>
+			<key>default</key><string>auto</string>
+			<key>defaults</key><string>com.imdbrevival.settings</string>
+			<key>validTitles</key>
+			<array>
+				<string>Automatic</string>
+				<string>Philippines</string>
+				<string>United States</string>
+				<string>United Kingdom</string>
+				<string>Canada</string>
+				<string>Australia</string>
+				<string>New Zealand</string>
+				<string>Ireland</string>
+				<string>India</string>
+				<string>Singapore</string>
+				<string>Malaysia</string>
+				<string>Indonesia</string>
+				<string>Thailand</string>
+				<string>Vietnam</string>
+				<string>Japan</string>
+				<string>South Korea</string>
+				<string>Hong Kong</string>
+				<string>Taiwan</string>
+				<string>Germany</string>
+				<string>France</string>
+				<string>Spain</string>
+				<string>Italy</string>
+				<string>Netherlands</string>
+				<string>Belgium</string>
+				<string>Switzerland</string>
+				<string>Austria</string>
+				<string>Sweden</string>
+				<string>Norway</string>
+				<string>Denmark</string>
+				<string>Finland</string>
+				<string>Poland</string>
+				<string>Portugal</string>
+				<string>Brazil</string>
+				<string>Mexico</string>
+				<string>Argentina</string>
+				<string>Chile</string>
+				<string>Colombia</string>
+				<string>South Africa</string>
+				<string>United Arab Emirates</string>
+				<string>Saudi Arabia</string>
+				<string>Turkey</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>auto</string>
+				<string>PH</string>
+				<string>US</string>
+				<string>GB</string>
+				<string>CA</string>
+				<string>AU</string>
+				<string>NZ</string>
+				<string>IE</string>
+				<string>IN</string>
+				<string>SG</string>
+				<string>MY</string>
+				<string>ID</string>
+				<string>TH</string>
+				<string>VN</string>
+				<string>JP</string>
+				<string>KR</string>
+				<string>HK</string>
+				<string>TW</string>
+				<string>DE</string>
+				<string>FR</string>
+				<string>ES</string>
+				<string>IT</string>
+				<string>NL</string>
+				<string>BE</string>
+				<string>CH</string>
+				<string>AT</string>
+				<string>SE</string>
+				<string>NO</string>
+				<string>DK</string>
+				<string>FI</string>
+				<string>PL</string>
+				<string>PT</string>
+				<string>BR</string>
+				<string>MX</string>
+				<string>AR</string>
+				<string>CL</string>
+				<string>CO</string>
+				<string>ZA</string>
+				<string>AE</string>
+				<string>SA</string>
+				<string>TR</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSSwitchCell</string>
+			<key>label</key><string>Show where to watch</string>
+			<key>key</key><string>WhereToWatch</string>
+			<key>default</key><true/>
+			<key>defaults</key><string>com.imdbrevival.settings</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>Storage</string>
+			<key>footerText</key><string>Saves posters and photos you have seen (up to 40 MB) so they load instantly next time. Turning it off deletes them the next time IMDb opens.</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSSwitchCell</string>
+			<key>label</key><string>Keep images on device</string>
+			<key>key</key><string>KeepImages</string>
+			<key>default</key><true/>
+			<key>defaults</key><string>com.imdbrevival.settings</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>Letterboxd</string>
 			<key>footerText</key><string>Imports the star ratings from your public Letterboxd diary (your latest entries, about 50) each time IMDb opens. ★★★★½ becomes 9/10. Nothing is sent to Letterboxd.</string>
 		</dict>
@@ -59,11 +179,11 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>footerText</key><string>Movie and person data from TMDB and OMDb. This product uses the TMDB API but is not endorsed or certified by TMDB. Not affiliated with IMDb.</string>
+			<key>footerText</key><string>Movie and person data from TMDB and OMDb. This product uses the TMDB API but is not endorsed or certified by TMDB. Where-to-watch data by JustWatch. Not affiliated with IMDb.</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>footerText</key><string>IMDb Revival 1.0.10
+			<key>footerText</key><string>IMDb Revival 1.2.3
 Made with ♥ by kerthmfy
 github.com/kerthmfy/imdb-revival</string>
 			<key>footerAlignment</key><integer>1</integer>
