@@ -41,10 +41,15 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
     ★★★★½ becomes 9/10, and your review shows first under User Reviews. Nothing is sent to
     Letterboxd.
   - **Watchlist**: add and remove titles; the Watchlist screen lists them newest first.
-  - **Simkl**: ratings and the watchlist sync both ways. Ratings you make or remove in IMDb
+  - **Check In** (a title's share button > Check In > Just Check In) adds the film or episode to
+    **Your Check-Ins**.
+  - **Simkl**: ratings, the watchlist and what you watched sync both ways. Ratings you make or remove in IMDb
     are sent to Simkl, and your Simkl ratings for films and shows come into Your Ratings each
-    time IMDb opens. The watchlist mirrors Simkl's Plan to Watch. Episode ratings stay on the
-    device. See [Connecting Simkl](#connecting-simkl).
+    time IMDb opens. The watchlist mirrors Simkl's Plan to Watch. Your Check-Ins shows your
+    Simkl watch history (the latest 100 films and series, with each series' latest episode), and
+    checking in marks the film or episode watched on Simkl. A series page's Check In marks
+    nothing, and a film you have already watched counts again only with Simkl's rewatch feature
+    (PRO/VIP). Episode ratings stay on the device. See [Connecting Simkl](#connecting-simkl).
 - **Region**: certificates, release dates, where to watch, Coming Soon and In Theaters follow
   the country chosen in Settings (about 40 countries, or Automatic).
 - **Speed**: posters and photos you have seen are kept on the device (up to 40 MB), and
@@ -56,7 +61,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
 
 - **Real IMDb accounts**: IMDb's account system for this app is gone, so sign-in is local
   only and nothing syncs with imdb.com.
-- **Lists, check-ins**: these are not saved yet.
+- **Custom lists**: these are not saved yet.
 - **Sharing ratings**: the "Share my rating" option is removed.
 - **Metacritic critic reviews**: only the Metascore is shown, without critic counts or links.
 - **Trailers**: the old video host no longer serves them.

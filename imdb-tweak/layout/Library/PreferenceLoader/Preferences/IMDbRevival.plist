@@ -168,7 +168,7 @@
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>Sync</string>
-			<key>footerText</key><string>Syncs your ratings and watchlist (Plan to Watch) both ways with Simkl each time IMDb opens. Create an app at simkl.com/settings/developer (a TV, device or mobile app, not a server app), paste its Client ID here and choose Simkl. Then relaunch IMDb and enter the code it shows at simkl.com/pin. Choosing None disconnects Simkl and removes its ratings and watchlist titles from this iPad.</string>
+			<key>footerText</key><string>Syncs your ratings, watchlist (Plan to Watch) and check-ins (watch history) both ways with Simkl each time IMDb opens. Create an app at simkl.com/settings/developer (a TV, device or mobile app, not a server app), paste its Client ID here and choose Simkl. Then relaunch IMDb and enter the code it shows at simkl.com/pin. Choosing None disconnects Simkl and removes its ratings and watchlist titles from this iPad.</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSLinkListCell</string>
@@ -214,7 +214,7 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>footerText</key><string>IMDb Revival 1.6.0
+			<key>footerText</key><string>IMDb Revival 1.7.0
 Made with ♥ by kerthmfy
 github.com/kerthmfy/imdb-revival</string>
 			<key>footerAlignment</key><integer>1</integer>

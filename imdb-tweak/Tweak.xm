@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"1.6.0"
+#define kBuildTag @"1.7.0"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -1214,6 +1214,45 @@ static NSArray *AllWatchlistEntries(void) {
 static NSTimeInterval WatchlistModified(void) {
     @synchronized([NSFileManager class]) {
         return [[WatchlistLocked() objectForKey:@"modified"] doubleValue];
+    }
+}
+
+// Your Check-Ins: what you watched, newest first. Entries are ratings-style
+// title entries plus `added` (epoch seconds) and, for an episode, `episode`
+// ("S6 E4"). With Simkl connected this is your Simkl watch history; a check-in
+// made here shows at once and stays until Simkl has it.
+static NSString *CheckinsPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/imdb-revival-checkins.plist"];
+}
+
+static NSMutableArray *gCheckins = nil;
+
+static NSMutableArray *CheckinsLocked(void) {
+    if (!gCheckins) {
+        NSArray *disk = [NSArray arrayWithContentsOfFile:CheckinsPath()];
+        gCheckins = [[NSMutableArray alloc] initWithArray:(disk ? disk : [NSArray array])];
+    }
+    return gCheckins;
+}
+
+static NSArray *AllCheckins(void) {
+    @synchronized([NSFileManager class]) {
+        return [NSArray arrayWithArray:CheckinsLocked()];
+    }
+}
+
+static void SetCheckins(NSArray *items) {
+    @synchronized([NSFileManager class]) {
+        [CheckinsLocked() setArray:items];
+        [CheckinsLocked() writeToFile:CheckinsPath() atomically:YES];
+    }
+}
+
+static void AddCheckin(NSDictionary *e) {
+    @synchronized([NSFileManager class]) {
+        [CheckinsLocked() insertObject:e atIndex:0];
+        while ([CheckinsLocked() count] > 200) [CheckinsLocked() removeLastObject];
+        [CheckinsLocked() writeToFile:CheckinsPath() atomically:YES];
     }
 }
 
@@ -4460,6 +4499,9 @@ static NSString *ExtraRouteName(NSURLRequest *request) {
             return @"watchlist-add";
         if ([list isEqualToString:@"list-watchlist"] && [pc count] == 5 && [method isEqualToString:@"DELETE"])
             return @"watchlist-remove";
+        // Your Check-Ins, and Check In > Just Check In on a title.
+        if ([list isEqualToString:@"list-checkins"] && [pc count] == 4)
+            return [method isEqualToString:@"POST"] ? @"checkin-add" : @"checkins";
     }
     // What the app asks for right after a pretend sign-in: the account's lists,
     // watchlist, recommendations and the SSO cookie call. Answered as an empty
@@ -4783,6 +4825,77 @@ static NSData *WatchlistRemoveBody(NSURLRequest *request) {
         SimklWatchlistChanged(tconst, [was objectForKey:@"type"], NO);
     }
     return AppEnvelopeTTL([NSDictionary dictionaryWithObject:tconst forKey:@"id"], 0);
+}
+
+// GET /lists/<uconst>/list-checkins?start=&limit=&sort=[&view=lite]
+// (IMListAppResponse: data.{id, modified, total, items[{id, added, entityId,
+// title_data}]}). title_data is the app's IMTitle dictionary.
+static NSData *CheckinsBody(NSURLRequest *request) {
+    NSString *u = WatchlistUconst(request);
+    NSArray *all = AllCheckins();
+    // The whole list (at most 200) in the first page. The list screen asks
+    // for its next page again and again and appends each answer, so any page
+    // after the first is empty.
+    NSInteger start = QueryInt(request, @"start", 0);
+    NSInteger limit = start > 0 ? 0 : (NSInteger)[all count];
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSDictionary *e in (start > 0 ? [NSArray array] : all)) {
+        NSString *tconst = [e objectForKey:@"tconst"];
+        if (![tconst length]) continue;
+        NSMutableDictionary *td = [NSMutableDictionary dictionary];
+        [td setObject:tconst forKey:@"tconst"];
+        NSString *title = [e objectForKey:@"title"] ? [e objectForKey:@"title"] : @"";
+        if ([[e objectForKey:@"episode"] length]) title = [NSString stringWithFormat:@"%@: %@", title, [e objectForKey:@"episode"]];
+        [td setObject:title forKey:@"title"];
+        if ([e objectForKey:@"year"]) [td setObject:[NSString stringWithFormat:@"%@", [e objectForKey:@"year"]] forKey:@"year"];
+        if ([e objectForKey:@"type"]) [td setObject:[e objectForKey:@"type"] forKey:@"type"];
+        if ([e objectForKey:@"rating"]) [td setObject:[e objectForKey:@"rating"] forKey:@"average_rating"];
+        if ([e objectForKey:@"num_votes"]) [td setObject:[e objectForKey:@"num_votes"] forKey:@"num_ratings"];
+        if ([[e objectForKey:@"image"] isKindOfClass:[NSDictionary class]]) [td setObject:[e objectForKey:@"image"] forKey:@"image"];
+        NSTimeInterval added = [[e objectForKey:@"added"] doubleValue];
+        [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                          [NSString stringWithFormat:@"/lists/%@/list-checkins/%@-%.0f", u, tconst, added], @"id",
+                          AppISODate(added), @"added",
+                          [NSString stringWithFormat:@"/title/%@/", tconst], @"entityId",
+                          td, @"title_data", nil]];
+    }
+    NSTimeInterval newest = [all count] ? [[[all objectAtIndex:0] objectForKey:@"added"] doubleValue] : 0;
+    return AppEnvelopeTTL([NSDictionary dictionaryWithObjectsAndKeys:
+                           [NSString stringWithFormat:@"/lists/%@/list-checkins", u], @"id",
+                           @"Your Check-Ins", @"name", @"private", @"visibility", @"title", @"subject",
+                           AppISODate(newest > 0 ? newest : [[NSDate date] timeIntervalSince1970]), @"modified",
+                           [NSNumber numberWithUnsignedInteger:[all count]], @"total",
+                           [NSNumber numberWithInteger:start], @"start",
+                           [NSNumber numberWithInteger:limit], @"limit",
+                           items, @"items", nil], 0);
+}
+
+static void SimklMarkWatched(NSString *tconst, NSString *type);
+
+// POST /lists/<uconst>/list-checkins (const=<tt>&description=&facebook_share=):
+// Check In > Just Check In. Shows in Your Check-Ins at once and marks the
+// title watched on Simkl.
+static NSData *CheckinAddBody(NSURLRequest *request, NSString **errOut) {
+    NSString *asked = FormValue(request.HTTPBody, @"const");
+    if (![asked length]) asked = QueryValue(request, @"const");
+    asked = [asked stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    if (![asked hasPrefix:@"tt"]) {
+        if (errOut) *errOut = @"no const";
+        return nil;
+    }
+    NSString *real = RealTconstFor(asked);
+    NSMutableDictionary *e = RatingEntryForTitle([real length] ? real : asked);
+    [e removeObjectsForKeys:[NSArray arrayWithObjects:@"user_rating", @"rating_date", @"source", nil]];
+    [e setObject:asked forKey:@"tconst"];
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    [e setObject:[NSNumber numberWithDouble:now] forKey:@"added"];
+    [e setObject:@"app" forKey:@"source"];
+    AddCheckin(e);
+    SimklMarkWatched(asked, [e objectForKey:@"type"]);
+    NSString *u = WatchlistUconst(request);
+    NSString *list = [NSString stringWithFormat:@"/lists/%@/list-checkins", u];
+    return AppEnvelopeTTL([NSDictionary dictionaryWithObjectsAndKeys:list, @"list",
+                           [NSString stringWithFormat:@"%@/%@-%.0f", list, asked, now], @"id", nil], 0);
 }
 
 // app.imdb.com/user/<uconst>/ratings?start=&limit=&sort=[&user_rating=N]
@@ -6317,16 +6430,199 @@ static void SimklWatchlistPull(NSDictionary *act) {
                [NSNumber numberWithBool:complete], @"complete", nil]);
 }
 
+#pragma mark Simkl history (Your Check-Ins)
+
+static NSString *SimklISONow(void) {
+    NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
+    [f setLocale:[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease]];
+    [f setTimeZone:[NSTimeZone timeZoneWithName:@"UTC"]];
+    [f setDateFormat:@"yyyy-MM-dd'T'HH:mm:ss'Z'"];
+    return [f stringFromDate:[NSDate date]];
+}
+
+// Sends what waits in `hPush`: an array of { bucket, item } for
+// /sync/history ("movies" items {ids, watched_at}; "shows" items {ids,
+// seasons:[{number, episodes:[{number, watched_at}]}]}).
+static void SimklHistoryPush(void) {
+    NSMutableDictionary *st = SimklState();
+    NSArray *push = [st objectForKey:@"hPush"];
+    if (![push count]) return;
+    NSMutableDictionary *body = [NSMutableDictionary dictionary];
+    for (NSDictionary *p in push) {
+        NSString *bucket = [p objectForKey:@"bucket"];
+        NSMutableArray *list = [body objectForKey:bucket];
+        if (!list) { list = [NSMutableArray array]; [body setObject:list forKey:bucket]; }
+        [list addObject:[p objectForKey:@"item"]];
+    }
+    NSInteger status = 0;
+    SimklAPI(@"POST", @"/sync/history", body, &status);
+    if (status == 201 || status == 200) {
+        [st removeObjectForKey:@"hPush"];
+        [st removeObjectForKey:@"hKey"];   // pull the history again, now with these in it
+        SimklSaveState();
+    }
+}
+
+// Check In on a film or an episode: watched now. A whole series is not
+// marked, since that would mark every episode.
+static void SimklMarkWatched(NSString *tconst, NSString *type) {
+    if (!SimklOn()) return;
+    NSString *when = SimklISONow();
+    NSDictionary *entry = nil;
+    if ([tconst hasPrefix:@"tt97"]) {
+        NSString *ref = nil;
+        @synchronized([NSMutableDictionary class]) { ref = [[[EpisodeRefsLocked() objectForKey:tconst] retain] autorelease]; }
+        NSArray *p = [ref componentsSeparatedByString:@"/"];   // tmdb tv id / season / episode
+        if ([p count] != 3) return;
+        NSDictionary *ep = [NSDictionary dictionaryWithObjectsAndKeys:
+                            [NSNumber numberWithInteger:[[p objectAtIndex:2] integerValue]], @"number", when, @"watched_at", nil];
+        NSDictionary *season = [NSDictionary dictionaryWithObjectsAndKeys:
+                                [NSNumber numberWithInteger:[[p objectAtIndex:1] integerValue]], @"number",
+                                [NSArray arrayWithObject:ep], @"episodes", nil];
+        entry = [NSDictionary dictionaryWithObjectsAndKeys:@"shows", @"bucket",
+                 [NSDictionary dictionaryWithObjectsAndKeys:
+                  [NSDictionary dictionaryWithObject:[p objectAtIndex:0] forKey:@"tmdb"], @"ids",
+                  [NSArray arrayWithObject:season], @"seasons", nil], @"item", nil];
+    } else {
+        if (![SimklBucket(tconst, type) isEqualToString:@"movies"] || !SimklIds(tconst)) return;
+        entry = [NSDictionary dictionaryWithObjectsAndKeys:@"movies", @"bucket",
+                 [NSDictionary dictionaryWithObjectsAndKeys:SimklIds(tconst), @"ids", when, @"watched_at", nil], @"item", nil];
+    }
+    dispatch_async(SimklQueue(), ^{
+        NSMutableDictionary *st = SimklState();
+        NSMutableArray *push = [NSMutableArray arrayWithArray:
+                                ([st objectForKey:@"hPush"] ? [st objectForKey:@"hPush"] : [NSArray array])];
+        [push addObject:entry];
+        [st setObject:push forKey:@"hPush"];
+        SimklSaveState();
+        if (SimklAccessToken()) {
+            @try { SimklHistoryPush(); SimklSync(); }
+            @catch (NSException *e) { LogException(@"simkl", e); }
+        }
+    });
+}
+
+// "S06E04" -> "S6 E4"; nil otherwise.
+static NSString *EpisodeLabel(id v) {
+    if (![v isKindOfClass:[NSString class]]) return nil;
+    NSScanner *sc = [NSScanner scannerWithString:v];
+    NSInteger season = 0, episode = 0;
+    if (![sc scanString:@"S" intoString:NULL] || ![sc scanInteger:&season] ||
+        ![sc scanString:@"E" intoString:NULL] || ![sc scanInteger:&episode]) return nil;
+    return [NSString stringWithFormat:@"S%ld E%ld", (long)season, (long)episode];
+}
+
+// Rebuilds Your Check-Ins from Simkl when /sync/activities moved: the 100
+// most recently watched films, series (with the latest episode) and anime.
+// Check-ins made here that Simkl does not have yet stay on top.
+static void SimklHistoryPull(NSDictionary *act) {
+    NSMutableDictionary *st = SimklState();
+    NSMutableArray *stamps = [NSMutableArray array];
+    for (NSString *k in [NSArray arrayWithObjects:@"movies", @"tv_shows", @"anime", nil]) {
+        id b = [act objectForKey:k];
+        id v = [b isKindOfClass:[NSDictionary class]] ? [b objectForKey:@"all"] : nil;
+        [stamps addObject:([v isKindOfClass:[NSString class]] ? v : @"-")];
+    }
+    NSString *key = [stamps componentsJoinedByString:@"|"];
+    if ([key isEqualToString:[st objectForKey:@"hKey"]] && ![[st objectForKey:@"hPush"] count]) return;
+
+    NSMutableArray *watched = [NSMutableArray array];
+    for (NSArray *q in [NSArray arrayWithObjects:
+                        [NSArray arrayWithObjects:@"/sync/all-items/movies/completed", @"movies", nil],
+                        [NSArray arrayWithObjects:@"/sync/all-items/shows", @"shows", nil],
+                        [NSArray arrayWithObjects:@"/sync/all-items/anime", @"anime", nil], nil]) {
+        NSInteger status = 0;
+        id r = SimklAPI(@"GET", [q objectAtIndex:0], nil, &status);
+        if (status != 200) return;
+        NSString *bucket = [q objectAtIndex:1];
+        id items = [r isKindOfClass:[NSDictionary class]] ? [r objectForKey:bucket] : nil;
+        if (![items isKindOfClass:[NSArray class]]) continue;
+        for (id item in items) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            id when = [item objectForKey:@"last_watched_at"];
+            if (![when isKindOfClass:[NSString class]]) continue;
+            [watched addObject:[NSDictionary dictionaryWithObjectsAndKeys:item, @"item", bucket, @"bucket", when, @"when", nil]];
+        }
+    }
+    [watched sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [[b objectForKey:@"when"] compare:[a objectForKey:@"when"]];
+    }];
+
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableDictionary *known = [NSMutableDictionary dictionary];   // tconst -> earlier check-in entry
+    for (NSDictionary *e in AllCheckins()) {
+        if ([e objectForKey:@"tconst"] && ![known objectForKey:[e objectForKey:@"tconst"]])
+            [known setObject:e forKey:[e objectForKey:@"tconst"]];
+    }
+    NSUInteger lookups = 0;
+    for (NSDictionary *w in watched) {
+        if ([out count] >= 100) break;
+        NSDictionary *item = [w objectForKey:@"item"];
+        NSString *bucket = [w objectForKey:@"bucket"];
+        BOOL movie = [bucket isEqualToString:@"movies"];
+        id m = [item objectForKey:(movie ? @"movie" : @"show")];
+        id ids = [m isKindOfClass:[NSDictionary class]] ? [m objectForKey:@"ids"] : nil;
+        if (![ids isKindOfClass:[NSDictionary class]]) continue;
+        NSString *imdb = SimklString([ids objectForKey:@"imdb"]);
+        NSString *tmdb = [bucket isEqualToString:@"anime"] ? nil : SimklString([ids objectForKey:@"tmdb"]);
+        NSString *tconst = [imdb hasPrefix:@"tt"] ? imdb
+                         : (tmdb ? SyntheticTconst(movie ? @"movie" : @"tv", tmdb) : nil);
+        if (![tconst length]) continue;
+        NSDictionary *base = [known objectForKey:tconst];
+        if (!base) base = RatingEntry(tconst);
+        if (!base) base = WatchlistEntry(tconst);
+        NSMutableDictionary *e = base ? [NSMutableDictionary dictionaryWithDictionary:base] : nil;
+        if (!e && lookups < 60) {
+            lookups++;
+            if (tmdb) {
+                NSDictionary *x = AppTitleFromTmdb(TmdbGetJSON([NSString stringWithFormat:@"%@/%@",
+                                                                (movie ? @"movie" : @"tv"), tmdb]),
+                                                   (movie ? @"movie" : @"tv"));
+                if (x) e = [NSMutableDictionary dictionaryWithDictionary:x];
+            } else {
+                e = RatingEntryForTitle(tconst);
+            }
+        }
+        if (!e) {
+            e = [NSMutableDictionary dictionary];
+            if (SimklString([m objectForKey:@"title"])) [e setObject:SimklString([m objectForKey:@"title"]) forKey:@"title"];
+            if (SimklString([m objectForKey:@"year"])) [e setObject:SimklString([m objectForKey:@"year"]) forKey:@"year"];
+            [e setObject:(movie ? @"feature" : @"tv_series") forKey:@"type"];
+        }
+        [e removeObjectsForKeys:[NSArray arrayWithObjects:@"user_rating", @"rating_date", @"source", @"episode", nil]];
+        [e setObject:tconst forKey:@"tconst"];
+        NSString *ep = movie ? nil : EpisodeLabel([item objectForKey:@"last_watched"]);
+        if (ep) [e setObject:ep forKey:@"episode"];
+        [e setObject:[NSNumber numberWithDouble:SimklEpoch([w objectForKey:@"when"])] forKey:@"added"];
+        [e setObject:@"simkl" forKey:@"source"];
+        [out addObject:e];
+    }
+    // Check-ins made here and not sent yet.
+    if ([[st objectForKey:@"hPush"] count]) {
+        NSMutableArray *mine = [NSMutableArray array];
+        for (NSDictionary *e in AllCheckins()) if ([[e objectForKey:@"source"] isEqualToString:@"app"]) [mine addObject:e];
+        [out replaceObjectsInRange:NSMakeRange(0, 0) withObjectsFromArray:mine];
+    }
+    SetCheckins(out);
+    [st setObject:key forKey:@"hKey"];
+    SimklSaveState();
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"simkl-history", @"event", ProbeISO8601(), @"ts",
+               [NSNumber numberWithUnsignedInteger:[watched count]], @"watched",
+               [NSNumber numberWithUnsignedInteger:[out count]], @"kept", nil]);
+}
+
 static void SimklSync(void) {
     if (!SimklOn() || !SimklAccessToken()) return;
     @try {
         SimklQueueLocalRatings();
         SimklPush();
         SimklWatchlistPush();
+        SimklHistoryPush();
         NSInteger status = 0;
         id act = SimklAPI(@"GET", @"/sync/activities", nil, &status);
         if (![act isKindOfClass:[NSDictionary class]]) return;
         SimklPull(act);
+        SimklHistoryPull(act);
         SimklWatchlistPull(act);
     }
     @catch (NSException *e) { LogException(@"simkl", e); }
@@ -6396,6 +6692,9 @@ static void SimklStart(BOOL fromSignIn) {
                 for (NSDictionary *e in AllWatchlistEntries()) {
                     if ([[e objectForKey:@"source"] isEqualToString:@"simkl"]) SetWatchlistEntry([e objectForKey:@"tconst"], nil);
                 }
+                NSMutableArray *mine = [NSMutableArray array];
+                for (NSDictionary *e in AllCheckins()) if (![[e objectForKey:@"source"] isEqualToString:@"simkl"]) [mine addObject:e];
+                SetCheckins(mine);
                 [SimklState() removeAllObjects];
                 [[NSFileManager defaultManager] removeItemAtPath:SimklStatePath() error:NULL];
                 return;
@@ -6906,6 +7205,8 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         else if ([route isEqualToString:@"watchlist-head"]) body = UserEmptyBody();
         else if ([route isEqualToString:@"watchlist-add"]) body = WatchlistAddBody(request, &err);
         else if ([route isEqualToString:@"watchlist-remove"]) body = WatchlistRemoveBody(request);
+        else if ([route isEqualToString:@"checkins"]) body = CheckinsBody(request);
+        else if ([route isEqualToString:@"checkin-add"]) body = CheckinAddBody(request, &err);
         else if ([route isEqualToString:@"user-reviews"]) body = UserReviewsBody(request, &err);
         else if ([route isEqualToString:@"metacritic"]) body = MetacriticBody(request, &err);
         else if ([route isEqualToString:@"rating"]) body = RatingBody(request, &err);
