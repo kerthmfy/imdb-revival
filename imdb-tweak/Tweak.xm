@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"1.7.0"
+#define kBuildTag @"1.8.1"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -278,7 +278,7 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut, NSMutable
 // 3 = cast entries carry `tmdbId` (4.50), 4 = adds `tmdbKind`, `tagline` and
 // `similar` from the details request (4.51). An entry below the current value
 // is refetched once.
-#define kTmdbMetaVersion 6
+#define kTmdbMetaVersion 8
 #define kTmdbStillsMax 12
 #define kHeroImagesMax 5
 static NSString *TitleInfoSource(void);
@@ -1008,14 +1008,6 @@ static NSDictionary *PersonFromName(NSString *n) {
             n, @"name", @"", @"nconst", nil];
 }
 
-static NSMutableArray *PeopleFromStars(NSArray *stars) {
-    NSMutableArray *out = [NSMutableArray array];
-    for (id n in stars) {
-        if (![n isKindOfClass:[NSString class]]) continue;
-        [out addObject:[NSDictionary dictionaryWithObject:PersonFromName(n) forKey:@"name"]];
-    }
-    return out;
-}
 
 // The archived cast entries always carry `char`, and the aux controller builds
 // its credits set with -addObject: on that value. A missing key reads as nil and
@@ -1068,6 +1060,71 @@ static NSString *TmdbIdFromSynthetic(NSString *ident, NSString *prefix) {
 // character and a headshot per person; the suggestion API's principal cast is
 // the fallback when TMDB has nothing, so the row is never empty for a known
 // title.
+// image.tmdb.org/t/p/<size>/<file> -> ia.media-imdb.com/images/tmdb/<file>,
+// which the image route relays (the app sizes and crops IMDb image URLs).
+static NSString *TmdbAppImageURL(id img) {
+    if (![img isKindOfClass:[NSString class]] || ![img length]) return nil;
+    NSRange tp = [(NSString *)img rangeOfString:@"/t/p/"];
+    if (tp.location != NSNotFound) {
+        NSString *tail = [(NSString *)img substringFromIndex:tp.location + 5];
+        NSRange slash = [tail rangeOfString:@"/"];
+        if (slash.location != NSNotFound)
+            return [@"http://ia.media-imdb.com/images/tmdb/" stringByAppendingString:[tail substringFromIndex:slash.location + 1]];
+    }
+    return ImageURLForApp((NSString *)img);
+}
+
+// TMDB directors or writers (tmdbDirectors / tmdbWriters), or OMDb's names
+// when TMDB had none, as people the app can open: {name, nconst[, image,
+// job]}.
+static NSMutableArray *CrewPeople(NSDictionary *info, NSString *tmdbKey, NSString *namesKey) {
+    NSMutableArray *out = [NSMutableArray array];
+    id dirs = [info objectForKey:tmdbKey];
+    if ([dirs isKindOfClass:[NSArray class]]) {
+        for (id p in dirs) {
+            if (![p isKindOfClass:[NSDictionary class]] || ![[p objectForKey:@"name"] length]) continue;
+            NSMutableDictionary *person = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                           [p objectForKey:@"name"], @"name",
+                                           SyntheticNconst([p objectForKey:@"tmdbId"]), @"nconst", nil];
+            NSString *url = TmdbAppImageURL([p objectForKey:@"image"]);
+            if (url) [person setObject:[NSDictionary dictionaryWithObjectsAndKeys:url, @"url",
+                                        [NSNumber numberWithInt:185], @"width",
+                                        [NSNumber numberWithInt:278], @"height", nil] forKey:@"image"];
+            if ([[p objectForKey:@"job"] length]) [person setObject:[p objectForKey:@"job"] forKey:@"job"];
+            [out addObject:person];
+        }
+    }
+    if ([out count]) return out;
+    for (id n in ([[info objectForKey:namesKey] isKindOfClass:[NSArray class]] ? [info objectForKey:namesKey] : [NSArray array])) {
+        if ([n isKindOfClass:[NSString class]]) [out addObject:PersonFromName(n)];
+    }
+    return out;
+}
+
+static NSMutableArray *DirectorPeople(NSDictionary *info) { return CrewPeople(info, @"tmdbDirectors", @"directors"); }
+static NSMutableArray *WriterPeople(NSDictionary *info) { return CrewPeople(info, @"tmdbWriters", @"writers"); }
+
+// Writers as the title page lists them: {attr: "(screenplay)", name: person}.
+// Every archived entry carries `attr`, so it is always present, empty when
+// the job is unknown.
+static NSMutableArray *WriterSummary(NSDictionary *info) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *person in WriterPeople(info)) {
+        NSString *job = [person objectForKey:@"job"];
+        NSMutableDictionary *pn = [NSMutableDictionary dictionaryWithDictionary:person];
+        [pn removeObjectForKey:@"job"];
+        [out addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                        ([job length] ? [NSString stringWithFormat:@"(%@)", job] : @""), @"attr", pn, @"name", nil]];
+    }
+    return out;
+}
+
+static NSMutableArray *DirectorSummary(NSDictionary *info) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *person in DirectorPeople(info)) [out addObject:[NSDictionary dictionaryWithObject:person forKey:@"name"]];
+    return out;
+}
+
 static NSMutableArray *CastEntriesFromInfo(NSDictionary *info) {
     NSMutableArray *out = [NSMutableArray array];
     id tmdb = [info objectForKey:@"tmdbCast"];
@@ -1112,17 +1169,6 @@ static NSMutableArray *CastEntriesFromInfo(NSDictionary *info) {
     return CastFromStars([stars isKindOfClass:[NSArray class]] ? stars : [NSArray array]);
 }
 
-// Writers carry `attr` ("(novel)", "(screenplay)") in every archived entry, so
-// the key stays present and empty for the same reason as `char` above.
-static NSMutableArray *WritersFromStars(NSArray *stars) {
-    NSMutableArray *out = [NSMutableArray array];
-    for (id n in stars) {
-        if (![n isKindOfClass:[NSString class]]) continue;
-        [out addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                        @"", @"attr", PersonFromName(n), @"name", nil]];
-    }
-    return out;
-}
 
 // --- your ratings ------------------------------------------------------------
 // Ratings made while signed in to the pretend account, kept on the device in the
@@ -1417,14 +1463,10 @@ static void ApplyTitleInfoToTitleData(NSMutableDictionary *d, NSDictionary *info
               forKey:@"release_date"];
     }
 
-    NSArray *dirs = [info objectForKey:@"directors"];
-    if ([dirs isKindOfClass:[NSArray class]] && [dirs count]) {
-        [d setObject:PeopleFromStars(dirs) forKey:@"directors_summary"];
-    }
-    NSArray *writers = [info objectForKey:@"writers"];
-    if ([writers isKindOfClass:[NSArray class]] && [writers count]) {
-        [d setObject:WritersFromStars(writers) forKey:@"writers_summary"];
-    }
+    NSArray *dirSummary = DirectorSummary(info);
+    if ([dirSummary count]) [d setObject:dirSummary forKey:@"directors_summary"];
+    NSArray *wrSummary = WriterSummary(info);
+    if ([wrSummary count]) [d setObject:wrSummary forKey:@"writers_summary"];
 }
 
 // The title page's zulu half (IMTitleMaindetailsZuluResponse) is parsed from the
@@ -1713,16 +1755,10 @@ static NSMutableDictionary *TitleWidgetsFromInfo(NSDictionary *info) {
     if ([info objectForKey:@"votes"]) [arate setObject:[info objectForKey:@"votes"] forKey:@"num_votes"];
     [widgets setObject:arate forKey:@"arate"];
 
-    NSArray *dirs = [info objectForKey:@"directors"];
-    if ([dirs isKindOfClass:[NSArray class]] && [dirs count]) {
-        [widgets setObject:[NSDictionary dictionaryWithObject:PeopleFromStars(dirs) forKey:@"people"]
-                    forKey:@"drct"];
-    }
-    NSArray *writers = [info objectForKey:@"writers"];
-    if ([writers isKindOfClass:[NSArray class]] && [writers count]) {
-        [widgets setObject:[NSDictionary dictionaryWithObject:WritersFromStars(writers) forKey:@"people"]
-                    forKey:@"wrt"];
-    }
+    NSArray *dirSummary = DirectorSummary(info);
+    if ([dirSummary count]) [widgets setObject:[NSDictionary dictionaryWithObject:dirSummary forKey:@"people"] forKey:@"drct"];
+    NSArray *wrSummary = WriterSummary(info);
+    if ([wrSummary count]) [widgets setObject:[NSDictionary dictionaryWithObject:wrSummary forKey:@"people"] forKey:@"wrt"];
     // Shapes taken from shim/build-title-aux.py, which the app already renders:
     // runt is {runtime: seconds} and rdat is {release_date: {normal: ...}}.
     // Invented key names here are what threw inside the app's own widgets.
@@ -1827,10 +1863,12 @@ static NSDictionary *CreditForPerson(NSString *name, NSString *character, NSStri
     NSMutableDictionary *person = [NSMutableDictionary dictionaryWithObject:(name ? name : @"")
                                                                     forKey:@"name"];
     [person setObject:(nconst ? nconst : @"") forKey:@"nconst"];
+    if ([nconst length]) [person setObject:[NSString stringWithFormat:@"/name/%@/", nconst] forKey:@"id"];
     NSDictionary *image = nil;
-    if ([imageURL isKindOfClass:[NSString class]] && [imageURL length]) {
+    NSString *appURL = TmdbAppImageURL(imageURL);
+    if (appURL) {
         image = [NSDictionary dictionaryWithObjectsAndKeys:
-                 imageURL, @"url",
+                 appURL, @"url",
                  [NSNumber numberWithInt:185], @"width",
                  [NSNumber numberWithInt:278], @"height", nil];
         [person setObject:image forKey:@"image"];
@@ -1842,9 +1880,8 @@ static NSDictionary *CreditForPerson(NSString *name, NSString *character, NSStri
     [c setObject:((character && [character length]) ? [NSArray arrayWithObject:character] : [NSArray array])
           forKey:@"characters"];
     [c setObject:[NSNumber numberWithBool:(character && [character length])] forKey:@"hasCharacter"];
-    [c setObject:@"" forKey:@"job"];
-    [c setObject:@"" forKey:@"as"];
-    [c setObject:@"" forKey:@"attribution"];
+    // No job, `as` or `attr`: present but empty, the iPhone list printed
+    // "Self - (as )".
     if (image) [c setObject:image forKey:@"image"];
     return c;
 }
@@ -1882,6 +1919,8 @@ static NSData *FullCreditsForInfo(NSDictionary *info) {
         [groups addObject:[NSDictionary dictionaryWithObjectsAndKeys:
                            @"Cast", @"name",
                            @"Cast", @"title",
+                           @"Cast", @"label",
+                           @"cast", @"token",
                            @"cast", @"category",
                            [NSNumber numberWithUnsignedInteger:[cast count]], @"totalCreditsCount",
                            cast, @"credits",
@@ -1892,18 +1931,44 @@ static NSData *FullCreditsForInfo(NSDictionary *info) {
 
     // OMDb knows the director for this film, so the section can be real instead
     // of the archived crew.
-    NSArray *dirs = [info objectForKey:@"directors"];
-    if ([dirs isKindOfClass:[NSArray class]] && [dirs count]) {
+    NSArray *dirPeople = DirectorPeople(info);
+    if ([dirPeople count]) {
         NSMutableArray *dc = [NSMutableArray array];
-        for (NSString *n in dirs) {
-            if ([n isKindOfClass:[NSString class]]) [dc addObject:CreditForName(n)];
+        for (NSDictionary *person in dirPeople) {
+            NSDictionary *img = [person objectForKey:@"image"];
+            [dc addObject:CreditForPerson([person objectForKey:@"name"], nil,
+                                          [img isKindOfClass:[NSDictionary class]] ? [img objectForKey:@"url"] : nil,
+                                          [person objectForKey:@"nconst"])];
         }
         [groups addObject:[NSDictionary dictionaryWithObjectsAndKeys:
                            @"Directed by", @"name",
                            @"Directed by", @"title",
+                           @"Directed by", @"label",
+                           @"directors", @"token",
                            @"directed by", @"category",
                            [NSNumber numberWithUnsignedInteger:[dc count]], @"totalCreditsCount",
                            dc, @"credits", dc, @"groups", dc, @"list", nil]];
+    }
+
+    // Writing credits; the title page's Writers row opens the "writers" group.
+    NSArray *wrPeople = WriterPeople(info);
+    if ([wrPeople count]) {
+        NSMutableArray *wc = [NSMutableArray array];
+        for (NSDictionary *person in wrPeople) {
+            NSDictionary *img = [person objectForKey:@"image"];
+            NSMutableDictionary *c = [NSMutableDictionary dictionaryWithDictionary:
+                                      CreditForPerson([person objectForKey:@"name"], nil,
+                                                      [img isKindOfClass:[NSDictionary class]] ? [img objectForKey:@"url"] : nil,
+                                                      [person objectForKey:@"nconst"])];
+            if ([[person objectForKey:@"job"] length]) [c setObject:[person objectForKey:@"job"] forKey:@"job"];
+            [wc addObject:c];
+        }
+        [groups addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                           @"Writing credits", @"name", @"Writing credits", @"title",
+                           @"Writing credits", @"label", @"writers", @"token",
+                           @"writing credits", @"category",
+                           [NSNumber numberWithUnsignedInteger:[wc count]], @"totalCreditsCount",
+                           wc, @"credits", wc, @"groups", wc, @"list", nil]];
     }
 
     NSDictionary *data = [NSDictionary dictionaryWithObjectsAndKeys:
@@ -2017,7 +2082,7 @@ static BOOL IsAppConfigRequest(NSURLRequest *request) {
     if (!match) return NO;
     NSString *path = request.URL.path ? request.URL.path : @"";
     if ([path hasPrefix:@"/ad-config/"]) return NO;
-    return [path hasSuffix:@"ipad.json.gz"];
+    return [path hasSuffix:@"ipad.json.gz"] || [path hasSuffix:@"iphone.json.gz"];
 }
 
 // Rollback switch for the layout work: touch this file and the config is left
@@ -2508,7 +2573,10 @@ static NSString *RouteNameForRequest(NSURLRequest *request) {
 
     if (IsHomepageRequest(request)) return @"homepage.json";
     if (IsTitleAuxRequest(request)) return @"title-auxiliary.json";
-    if (IsAppConfigRequest(request)) return ConfigOff() ? nil : @"app-config-ipad.json";
+    if (IsAppConfigRequest(request)) {
+        if (ConfigOff()) return nil;
+        return [path hasSuffix:@"iphone.json.gz"] ? @"app-config-iphone.json" : @"app-config-ipad.json";
+    }
     if (IsComingSoonRequest(request)) return @"comingsoon.json";
 
     if ([path isEqualToString:@"/hello"]) return @"hello.json";
@@ -2789,15 +2857,25 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
         *statusOut = 503;
         return JSONErrorBody([NSString stringWithFormat:@"IMDb revival: fixture %@ unreadable", name]);
     }
+    // The app sets its clock from data.time (-[IMDbEngine
+    // adjustClockSkewUsingServerDate:]). The archived 2011 time made every
+    // "now" in the app 2011, so a celebrity born in 2006 was "age 4".
     if ([name isEqualToString:@"hello.json"]) {
         *statusOut = 200;
+        id hroot = [NSJSONSerialization JSONObjectWithData:raw options:NSJSONReadingMutableContainers error:NULL];
+        id hdata = [hroot isKindOfClass:[NSDictionary class]] ? [hroot objectForKey:@"data"] : nil;
+        if ([hdata isKindOfClass:[NSMutableDictionary class]]) {
+            [hdata setObject:[NSNumber numberWithLongLong:(long long)time(NULL)] forKey:@"time"];
+            NSData *hout = [NSJSONSerialization dataWithJSONObject:hroot options:0 error:NULL];
+            if (hout) return hout;
+        }
         return raw;
     }
 
     // The layout file is served byte for byte: no exp, no @jstlMeta and nothing
     // per request. 4.33 ships the upstream file first (the rollback test), and
     // the variant with the cs widget is swapped in on the device later.
-    if ([name isEqualToString:@"app-config-ipad.json"]) {
+    if ([name hasPrefix:@"app-config-"]) {
         *statusOut = 200;
         // The title page's banner (IMConstPageHeroImageWidget) returns no photos
         // unless `-[IMAppConfigManager featureEnabled:@"titleHeroImages"]`, which
@@ -2815,6 +2893,12 @@ static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
             for (NSString *f in [NSArray arrayWithObjects:@"titleHeroImages", @"nameHeroImages", nil]) {
                 [(NSMutableDictionary *)features setObject:
                  [NSDictionary dictionaryWithObject:[NSNumber numberWithBool:YES] forKey:@"enabled"]
+                                                    forKey:f];
+            }
+            // Message boards closed in 2017; Amazon's DVD lists are gone.
+            for (NSString *f in [NSArray arrayWithObjects:@"messageBoards", @"amazonProductLists", nil]) {
+                [(NSMutableDictionary *)features setObject:
+                 [NSDictionary dictionaryWithObject:[NSNumber numberWithBool:NO] forKey:@"enabled"]
                                                     forKey:f];
             }
             PruneDeadLayout([(NSDictionary *)croot objectForKey:@"data"]);
@@ -3611,6 +3695,35 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
         }
         [out addObject:e];
     }
+    // Directors and writers with their TMDB ids, so each opens their own page
+    // (v8). A writer credited twice (story and screenplay) is listed once.
+    id crew = [croot isKindOfClass:[NSDictionary class]] ? [croot objectForKey:@"crew"] : nil;
+    if (metaOut && *metaOut && [crew isKindOfClass:[NSArray class]]) {
+        NSMutableArray *dirs = [NSMutableArray array], *writers = [NSMutableArray array];
+        NSMutableSet *seenWriters = [NSMutableSet set];
+        for (id p in crew) {
+            if (![p isKindOfClass:[NSDictionary class]]) continue;
+            BOOL director = [[p objectForKey:@"job"] isEqual:@"Director"];
+            BOOL writer = [[p objectForKey:@"department"] isEqual:@"Writing"];
+            if (!director && !writer) continue;
+            NSString *name = SuggestionString([p objectForKey:@"name"]);
+            id pid = [p objectForKey:@"id"];
+            if (![name length] || ![pid isKindOfClass:[NSNumber class]]) continue;
+            if (writer && !director && [seenWriters containsObject:pid]) continue;
+            NSMutableDictionary *e = [NSMutableDictionary dictionaryWithObjectsAndKeys:name, @"name", pid, @"tmdbId", nil];
+            NSString *profile = SuggestionString([p objectForKey:@"profile_path"]);
+            if ([profile length]) [e setObject:[NSString stringWithFormat:@"https://image.tmdb.org/t/p/w185%@", profile] forKey:@"image"];
+            if (director) [dirs addObject:e];
+            else {
+                NSString *job = SuggestionString([p objectForKey:@"job"]);
+                if ([job length]) [e setObject:[job lowercaseString] forKey:@"job"];
+                [seenWriters addObject:pid];
+                [writers addObject:e];
+            }
+        }
+        [*metaOut setObject:dirs forKey:@"tmdbDirectors"];
+        [*metaOut setObject:writers forKey:@"tmdbWriters"];
+    }
     return out;
 }
 
@@ -3854,6 +3967,33 @@ static NSDictionary *WideReleaseResource(NSArray *live) {
     }
     if (![entries count]) return nil;
     return [NSDictionary dictionaryWithObject:entries forKey:@"titlesInWideRelease"];
+}
+
+// The archived In Theaters list and trailers, emptied (see -runHomepage:).
+static NSData *EmptyArchivedHomeRows(NSData *body) {
+    if (![body length]) return body;
+    id root = [NSJSONSerialization JSONObjectWithData:body options:NSJSONReadingMutableContainers error:NULL];
+    if (![root isKindOfClass:[NSMutableDictionary class]]) return body;
+    [(NSMutableDictionary *)root setObject:[NSDictionary dictionaryWithObject:[NSArray array] forKey:@"titlesInWideRelease"]
+                                    forKey:@"showtimesWideReleases"];
+    [(NSMutableDictionary *)root setObject:[NSArray array] forKey:@"trailers"];
+    NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
+    return out ? out : body;
+}
+
+// The home screen while it exists, set and cleared by the hooks on the iPad's
+// IMTabletFrontPageViewController and the iPhone's HomeController, so a cold
+// start can redraw it once the live lists are in.
+static id gFrontPage = nil;
+static BOOL gHomeReloadWhenFresh = NO;
+
+static void ReloadHomeScreen(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([gFrontPage respondsToSelector:@selector(reloadPage)])
+            [gFrontPage performSelector:@selector(reloadPage)];
+        else if ([gFrontPage respondsToSelector:@selector(reloadPageNowIfVisisbleOrNextAppearance)])
+            [gFrontPage performSelector:@selector(reloadPageNowIfVisisbleOrNextAppearance)];
+    });
 }
 
 static NSData *InjectWideReleases(NSData *body, NSArray *live, NSInteger *countOut) {
@@ -4463,6 +4603,7 @@ static NSString *ExtraRouteName(NSURLRequest *request) {
     if ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/title/"] &&
         [path hasSuffix:@"/plot"]) return @"title-plot";
     if ([host isEqualToString:@"app.imdb.com"] && [path isEqualToString:@"/moviegenre"]) return @"moviegenre";
+    if ([host isEqualToString:@"app.imdb.com"] && [path isEqualToString:@"/keys"]) return @"keys";
     if ([host isEqualToString:@"api.imdbws.com"] &&
         [path rangeOfString:@"tv-episodes-v1.jstl"].location != NSNotFound) return @"tv-episodes";
     if ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/name/"] &&
@@ -4497,8 +4638,15 @@ static NSString *ExtraRouteName(NSURLRequest *request) {
             ([method isEqualToString:@"HEAD"] || [method isEqualToString:@"GET"])) return @"watchlist-head";
         if ([list isEqualToString:@"list-watchlist"] && [pc count] == 4 && [method isEqualToString:@"POST"])
             return @"watchlist-add";
+        // The iPhone's Your Watchlist reads the list itself, not the database.
+        if ([list isEqualToString:@"list-watchlist"] && [pc count] == 4 && [method isEqualToString:@"GET"])
+            return @"watchlist-list";
         if ([list isEqualToString:@"list-watchlist"] && [pc count] == 5 && [method isEqualToString:@"DELETE"])
             return @"watchlist-remove";
+        // One item of the iPhone's list (-[IMListItem refreshItemUsingEngine:]
+        // asks for each): <list>/<item id>.
+        if (([list isEqualToString:@"list-watchlist"] || [list isEqualToString:@"list-checkins"]) &&
+            [pc count] >= 5 && [method isEqualToString:@"GET"]) return @"list-item";
         // Your Check-Ins, and Check In > Just Check In on a title.
         if ([list isEqualToString:@"list-checkins"] && [pc count] == 4)
             return [method isEqualToString:@"POST"] ? @"checkin-add" : @"checkins";
@@ -4818,7 +4966,8 @@ static NSData *WatchlistAddBody(NSURLRequest *request, NSString **errOut) {
 
 // DELETE app.imdb.com/lists/<uconst>/list-watchlist/<tt>.
 static NSData *WatchlistRemoveBody(NSURLRequest *request) {
-    NSString *tconst = [request.URL.path lastPathComponent];
+    // "<tt>" from the iPad's database, "<tt>-<added>" from the iPhone's list.
+    NSString *tconst = [[[request.URL.path lastPathComponent] componentsSeparatedByString:@"-"] objectAtIndex:0];
     NSDictionary *was = WatchlistEntry(tconst);
     if (was) {
         SetWatchlistEntry(tconst, nil);
@@ -4830,9 +4979,71 @@ static NSData *WatchlistRemoveBody(NSURLRequest *request) {
 // GET /lists/<uconst>/list-checkins?start=&limit=&sort=[&view=lite]
 // (IMListAppResponse: data.{id, modified, total, items[{id, added, entityId,
 // title_data}]}). title_data is the app's IMTitle dictionary.
+// One list item: {id, added, entityId, title_data}. The id is
+// "<tconst>-<added>"; the app asks for <list>/<id> to refresh an item.
+static NSDictionary *ListItemDict(NSDictionary *e) {
+    NSString *tconst = [e objectForKey:@"tconst"];
+    if (![tconst length]) return nil;
+    NSMutableDictionary *td = [NSMutableDictionary dictionary];
+    [td setObject:tconst forKey:@"tconst"];
+    NSString *title = [e objectForKey:@"title"] ? [e objectForKey:@"title"] : @"";
+    if ([[e objectForKey:@"episode"] length]) title = [NSString stringWithFormat:@"%@: %@", title, [e objectForKey:@"episode"]];
+    [td setObject:title forKey:@"title"];
+    if ([e objectForKey:@"year"]) [td setObject:[NSString stringWithFormat:@"%@", [e objectForKey:@"year"]] forKey:@"year"];
+    if ([e objectForKey:@"type"]) [td setObject:[e objectForKey:@"type"] forKey:@"type"];
+    // The list item parser reads these with -numberFromString:.
+    if ([e objectForKey:@"rating"]) [td setObject:[NSString stringWithFormat:@"%@", [e objectForKey:@"rating"]] forKey:@"average_rating"];
+    if ([e objectForKey:@"num_votes"]) [td setObject:[NSString stringWithFormat:@"%@", [e objectForKey:@"num_votes"]] forKey:@"num_ratings"];
+    if ([[e objectForKey:@"image"] isKindOfClass:[NSDictionary class]]) [td setObject:[e objectForKey:@"image"] forKey:@"image"];
+    NSTimeInterval added = [[e objectForKey:@"added"] doubleValue];
+    return [NSDictionary dictionaryWithObjectsAndKeys:
+            [NSString stringWithFormat:@"%@-%.0f", tconst, added], @"id",
+            AppISODate(added), @"added",
+            [NSString stringWithFormat:@"/title/%@/", tconst], @"entityId",
+            td, @"title_data", nil];
+}
+
+// GET <list>/<tconst>-<added>: that item, from the watchlist or check-ins.
+static NSData *ListItemBody(NSURLRequest *request, NSString **errOut) {
+    NSString *tconst = [[[request.URL.path lastPathComponent] componentsSeparatedByString:@"-"] objectAtIndex:0];
+    NSDictionary *e = nil;
+    if ([request.URL.path rangeOfString:@"list-checkins"].location != NSNotFound) {
+        for (NSDictionary *c in AllCheckins()) if ([[c objectForKey:@"tconst"] isEqual:tconst]) { e = c; break; }
+    } else {
+        e = WatchlistEntry(tconst);
+    }
+    NSDictionary *it = e ? ListItemDict(e) : nil;
+    if (!it) {
+        if (errOut) *errOut = @"no such list item";
+        return nil;
+    }
+    // -[IMListItem refreshItemUsingEngine:] reads data.item; a missing
+    // title_data crashed the app.
+    NSDictionary *wrap = [NSDictionary dictionaryWithObject:it forKey:@"item"];
+    NSMutableDictionary *root = [NSMutableDictionary dictionary];
+    [root setObject:wrap forKey:@"data"];
+    [root setObject:wrap forKey:@"resource"];
+    [root setObject:[NSNumber numberWithLongLong:(long long)time(NULL)] forKey:@"exp"];
+    return [NSJSONSerialization dataWithJSONObject:root options:0 error:NULL];
+}
+
+static NSData *ListBody(NSURLRequest *request, NSString *listName, NSString *label, NSArray *all);
+
 static NSData *CheckinsBody(NSURLRequest *request) {
+    return ListBody(request, @"list-checkins", @"Your Check-Ins", AllCheckins());
+}
+
+// GET /lists/<uconst>/list-watchlist (the iPhone), newest first.
+static NSData *WatchlistListBody(NSURLRequest *request) {
+    NSArray *all = [AllWatchlistEntries() sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [(NSNumber *)[b objectForKey:@"added"] compare:(NSNumber *)[a objectForKey:@"added"]];
+    }];
+    return ListBody(request, @"list-watchlist", @"Your Watchlist", all);
+}
+
+// A user list as IMListAppResponse, from entries newest first.
+static NSData *ListBody(NSURLRequest *request, NSString *listName, NSString *label, NSArray *all) {
     NSString *u = WatchlistUconst(request);
-    NSArray *all = AllCheckins();
     // The whole list (at most 200) in the first page. The list screen asks
     // for its next page again and again and appends each answer, so any page
     // after the first is empty.
@@ -4840,29 +5051,13 @@ static NSData *CheckinsBody(NSURLRequest *request) {
     NSInteger limit = start > 0 ? 0 : (NSInteger)[all count];
     NSMutableArray *items = [NSMutableArray array];
     for (NSDictionary *e in (start > 0 ? [NSArray array] : all)) {
-        NSString *tconst = [e objectForKey:@"tconst"];
-        if (![tconst length]) continue;
-        NSMutableDictionary *td = [NSMutableDictionary dictionary];
-        [td setObject:tconst forKey:@"tconst"];
-        NSString *title = [e objectForKey:@"title"] ? [e objectForKey:@"title"] : @"";
-        if ([[e objectForKey:@"episode"] length]) title = [NSString stringWithFormat:@"%@: %@", title, [e objectForKey:@"episode"]];
-        [td setObject:title forKey:@"title"];
-        if ([e objectForKey:@"year"]) [td setObject:[NSString stringWithFormat:@"%@", [e objectForKey:@"year"]] forKey:@"year"];
-        if ([e objectForKey:@"type"]) [td setObject:[e objectForKey:@"type"] forKey:@"type"];
-        if ([e objectForKey:@"rating"]) [td setObject:[e objectForKey:@"rating"] forKey:@"average_rating"];
-        if ([e objectForKey:@"num_votes"]) [td setObject:[e objectForKey:@"num_votes"] forKey:@"num_ratings"];
-        if ([[e objectForKey:@"image"] isKindOfClass:[NSDictionary class]]) [td setObject:[e objectForKey:@"image"] forKey:@"image"];
-        NSTimeInterval added = [[e objectForKey:@"added"] doubleValue];
-        [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                          [NSString stringWithFormat:@"/lists/%@/list-checkins/%@-%.0f", u, tconst, added], @"id",
-                          AppISODate(added), @"added",
-                          [NSString stringWithFormat:@"/title/%@/", tconst], @"entityId",
-                          td, @"title_data", nil]];
+        NSDictionary *it = ListItemDict(e);
+        if (it) [items addObject:it];
     }
     NSTimeInterval newest = [all count] ? [[[all objectAtIndex:0] objectForKey:@"added"] doubleValue] : 0;
     return AppEnvelopeTTL([NSDictionary dictionaryWithObjectsAndKeys:
-                           [NSString stringWithFormat:@"/lists/%@/list-checkins", u], @"id",
-                           @"Your Check-Ins", @"name", @"private", @"visibility", @"title", @"subject",
+                           [NSString stringWithFormat:@"/lists/%@/%@", u, listName], @"id",
+                           label, @"name", @"private", @"visibility", @"title", @"subject",
                            AppISODate(newest > 0 ? newest : [[NSDate date] timeIntervalSince1970]), @"modified",
                            [NSNumber numberWithUnsignedInteger:[all count]], @"total",
                            [NSNumber numberWithInteger:start], @"start",
@@ -5180,10 +5375,40 @@ static NSString *TmdbGenreId(NSString *key) {
     return [m objectForKey:[[key lowercaseString] stringByReplacingOccurrencesOfString:@"-" withString:@"_"]];
 }
 
+// app.imdb.com/keys?type=genre (IMGenresResponse: data.keys.{label, token,
+// list[{key, label}]}): the iPhone's Most Popular by Genre list. Each key
+// opens /moviegenre?genre=<key>.
+static NSData *KeysBody(NSURLRequest *request, NSString **errOut) {
+    if (![QueryValue(request, @"type") isEqualToString:@"genre"]) {
+        if (errOut) *errOut = @"keys: only type=genre";
+        return nil;
+    }
+    NSArray *pairs = [NSArray arrayWithObjects:
+                      @"action", @"Action", @"adventure", @"Adventure", @"animation", @"Animation",
+                      @"comedy", @"Comedy", @"crime", @"Crime", @"documentary", @"Documentary",
+                      @"drama", @"Drama", @"family", @"Family", @"fantasy", @"Fantasy",
+                      @"history", @"History", @"horror", @"Horror", @"music", @"Music",
+                      @"mystery", @"Mystery", @"romance", @"Romance", @"sci_fi", @"Sci-Fi",
+                      @"thriller", @"Thriller", @"war", @"War", @"western", @"Western", nil];
+    NSMutableArray *list = [NSMutableArray array];
+    for (NSUInteger i = 0; i + 1 < [pairs count]; i += 2) {
+        [list addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                         [pairs objectAtIndex:i], @"key", [pairs objectAtIndex:i + 1], @"label", nil]];
+    }
+    return AppEnvelope([NSDictionary dictionaryWithObject:
+                        [NSDictionary dictionaryWithObjectsAndKeys:@"Genres", @"label", @"genre", @"token", list, @"list", nil]
+                                                   forKey:@"keys"]);
+}
+
 static NSData *MovieGenreBody(NSURLRequest *request, NSString **errOut) {
     NSString *key = QueryValue(request, @"genre");
     NSString *gid = key ? TmdbGenreId(key) : nil;
-    if (!gid) {
+    // TMDB has no Biography genre; its "biography" keyword is the same list.
+    BOOL biography = [[key lowercaseString] isEqualToString:@"biography"];
+    NSString *filter = biography ? @"with_keywords=5565" : [NSString stringWithFormat:@"with_genres=%@", gid];
+    // Documentaries rarely reach 2,000 votes, so their bar is lower.
+    NSInteger minVotes = [[key lowercaseString] isEqualToString:@"documentary"] ? 500 : (biography ? 1000 : 2000);
+    if (!gid && !biography) {
         if (errOut) *errOut = @"moviegenre: no TMDB genre";
         return nil;
     }
@@ -5193,8 +5418,8 @@ static NSData *MovieGenreBody(NSURLRequest *request, NSString **errOut) {
     NSMutableArray *results = [NSMutableArray array];
     for (int pg = 1; pg <= 3; pg++) {
         id root = TmdbGetJSON([NSString stringWithFormat:
-                               @"discover/movie?with_genres=%@&sort_by=vote_average.desc&vote_count.gte=2000&page=%d",
-                               gid, pg]);
+                               @"discover/movie?%@&sort_by=vote_average.desc&vote_count.gte=%ld&page=%d",
+                               filter, (long)minVotes, pg]);
         id page = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"results"] : nil;
         if (![page isKindOfClass:[NSArray class]] || ![page count]) break;
         [results addObjectsFromArray:page];
@@ -7025,6 +7250,11 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     NSInteger live = 0;
     NSInteger hero = 0;
     NSData *body = ServeRoute(request, nil, &status, &route, &ctype);
+    // Cold start (nothing cached yet): the archive's 2011 In Theaters titles,
+    // which have no posters, would stand in until the refresh lands. The row
+    // starts empty instead, and the page reloads once the live list is in.
+    BOOL cold = ![known count];
+    if (cold) body = EmptyArchivedHomeRows(body);
     body = InjectWideReleases(body, known, &live);
     body = InjectTrailers(body, HomeHeroForAnswer(), &hero);
     if (!body) body = [NSData data];
@@ -7053,6 +7283,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     if (!gHomeRefreshQueued &&
         (homeAge < 0 || homeAge > kHomeMaxAgeS || ![HomeHeroForAnswer() count])) {
         gHomeRefreshQueued = YES;
+        gHomeReloadWhenFresh = cold;
         [self queueHomeRefresh];
     }
 }
@@ -7088,6 +7319,10 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         NSTimeInterval now = (NSTimeInterval)time(NULL);
         HomeCacheSet(live, hero, now, @"refresh");
         HomeCacheWrite(live, hero, now);
+    }
+    if (gHomeReloadWhenFresh && ([live count] || [hero count])) {
+        gHomeReloadWhenFresh = NO;
+        ReloadHomeScreen();
     }
     ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
                @"home_refresh", @"event",
@@ -7197,6 +7432,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         if ([route isEqualToString:@"image-list"]) body = ImageListBody(request, &err);
         else if ([route isEqualToString:@"title-plot"]) body = TitlePlotBody(request, &err);
         else if ([route isEqualToString:@"moviegenre"]) body = MovieGenreBody(request, &err);
+        else if ([route isEqualToString:@"keys"]) body = KeysBody(request, &err);
         else if ([route isEqualToString:@"name-filmography"]) body = NameFilmographyBody(request, &err);
         else if ([route isEqualToString:@"chart"]) body = ChartBody(request, &err);
         else if ([route isEqualToString:@"auth"]) body = AuthBody(request);
@@ -7206,6 +7442,8 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         else if ([route isEqualToString:@"watchlist-add"]) body = WatchlistAddBody(request, &err);
         else if ([route isEqualToString:@"watchlist-remove"]) body = WatchlistRemoveBody(request);
         else if ([route isEqualToString:@"checkins"]) body = CheckinsBody(request);
+        else if ([route isEqualToString:@"watchlist-list"]) body = WatchlistListBody(request);
+        else if ([route isEqualToString:@"list-item"]) body = ListItemBody(request, &err);
         else if ([route isEqualToString:@"checkin-add"]) body = CheckinAddBody(request, &err);
         else if ([route isEqualToString:@"user-reviews"]) body = UserReviewsBody(request, &err);
         else if ([route isEqualToString:@"metacritic"]) body = MetacriticBody(request, &err);
@@ -7444,10 +7682,12 @@ static void PurgeStaleURLCache(void) {
 static void PurgeStaleAppConfig(void) {
     NSString *caches = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches"];
     NSString *marker = [caches stringByAppendingPathComponent:@"imdb-config-purged"];
-    NSString *served = [kRoutesDir stringByAppendingPathComponent:@"app-config-ipad.json"];
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSDictionary *attrs = [fm attributesOfItemAtPath:served error:NULL];
-    unsigned long long size = [[attrs objectForKey:NSFileSize] unsignedLongLongValue];
+    unsigned long long size = 0;
+    for (NSString *f in [NSArray arrayWithObjects:@"app-config-ipad.json", @"app-config-iphone.json", nil]) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:[kRoutesDir stringByAppendingPathComponent:f] error:NULL];
+        size += [[attrs objectForKey:NSFileSize] unsignedLongLongValue];
+    }
     NSString *sig = [NSString stringWithFormat:@"%@-%llu", kBuildTag, size];
     NSString *have = [NSString stringWithContentsOfFile:marker
                                                encoding:NSUTF8StringEncoding
@@ -7783,6 +8023,16 @@ static void InstallDataWrapperAccessorHooks(void) {
 
 - (void)setDataSource:(id)source {
     LogPayload(source, @"frontpage-setDataSource");
+    %orig;
+}
+
+- (void)viewDidLoad {
+    %orig;
+    gFrontPage = self;
+}
+
+- (void)dealloc {
+    if (gFrontPage == self) gFrontPage = nil;
     %orig;
 }
 
@@ -8441,6 +8691,94 @@ static void HideShareRow(UIView *root) {
 %hook PreferencesManager
 - (BOOL)shareTitleRatings {
     return NO;
+}
+%end
+
+// iPhone: Top Box Office rows. The cell formats `gross` and `weekend` and
+// searches the result; TMDB has no grosses, so a row without them crashed the
+// app (nil argument to -rangeOfString:). Without them it is a plain title row.
+%hook IMPosterTableViewCell
+- (void)applyBoxOfficeItem:(id)item {
+    if ([item respondsToSelector:@selector(gross)] && ![item performSelector:@selector(gross)] &&
+        [item respondsToSelector:@selector(title)] && [self respondsToSelector:@selector(applyTitle:)]) {
+        [self performSelector:@selector(applyTitle:) withObject:[item performSelector:@selector(title)]];
+        return;
+    }
+    %orig;
+}
+%end
+
+// iPhone menus (Home, Movies, TV, Celebs) are built in code. Rows whose source
+// is gone are taken out by their ref tag, then any section left empty.
+//   sh showtimes, feat featured lists / articles, dvd dvdbs DVD & Blu-ray,
+//   bpw Best Picture Winners, tvt On Tonight, tvr Episode Recaps,
+//   fmi Photo Galleries, brn Born Today, brth Birthdays, bd Message Boards,
+//   not Notifications (push is gone).
+@interface NSObject (IMDBMenuRows)
+- (id)sectionControllerAtIndex:(NSUInteger)i;
+- (void)removeSectionControllerAtIndex:(NSUInteger)i;
+- (NSArray *)cellControllers;
+- (void)removeCellControllerAtIndex:(NSUInteger)i;
+@end
+
+static void StripDeadMenuRows(id controller) {
+    static NSSet *dead = nil;
+    if (!dead) dead = [[NSSet alloc] initWithObjects:@"sh", @"feat", @"dvd", @"dvdbs", @"bpw", @"tvt", @"tvr",
+                       @"fmi", @"brn", @"brth", @"bd", @"not", nil];
+    id ds = [controller respondsToSelector:@selector(dataSource)] ? [controller performSelector:@selector(dataSource)] : nil;
+    if (![ds respondsToSelector:@selector(sectionControllerAtIndex:)]) return;
+    @try {
+        NSInteger sections = (NSInteger)[ds count];
+        for (NSInteger si = sections - 1; si >= 0; si--) {
+            id sec = [ds sectionControllerAtIndex:(NSUInteger)si];
+            NSArray *cells = [sec respondsToSelector:@selector(cellControllers)] ? [sec cellControllers] : nil;
+            for (NSInteger ci = (NSInteger)[cells count] - 1; ci >= 0; ci--) {
+                id cell = [cells objectAtIndex:(NSUInteger)ci];
+                id tag = [cell respondsToSelector:@selector(refTagFragment)] ? [cell performSelector:@selector(refTagFragment)] : nil;
+                if ([tag isKindOfClass:[NSString class]] && [dead containsObject:tag])
+                    [sec removeCellControllerAtIndex:(NSUInteger)ci];
+            }
+            if ([cells count] && [sec respondsToSelector:@selector(count)] && [sec count] == 0)
+                [ds removeSectionControllerAtIndex:(NSUInteger)si];
+        }
+    } @catch (NSException *e) { LogException(@"menu", e); }
+    if ([controller respondsToSelector:@selector(tableView)]) [[controller performSelector:@selector(tableView)] reloadData];
+}
+
+%hook HomeController
+- (void)setUpTableContent {
+    %orig;
+    StripDeadMenuRows(self);
+}
+// Movies, TV and Celebs are subclasses; only the home screen itself counts.
+- (void)viewDidLoad {
+    %orig;
+    if ([self class] == objc_getClass("HomeController")) gFrontPage = self;
+}
+- (void)dealloc {
+    if (gFrontPage == self) gFrontPage = nil;
+    %orig;
+}
+// Top, Movie, TV and Celebrity News: there is no news source.
+- (void)addNewsTeaserToSection:(id)section forChannel:(id)channel withHeader:(id)header {
+}
+%end
+%hook MoviesHomeController
+- (void)setUpTableContent {
+    %orig;
+    StripDeadMenuRows(self);
+}
+%end
+%hook TVHomeController
+- (void)setUpTableContent {
+    %orig;
+    StripDeadMenuRows(self);
+}
+%end
+%hook PeopleHomeController
+- (void)setUpTableContent {
+    %orig;
+    StripDeadMenuRows(self);
 }
 %end
 

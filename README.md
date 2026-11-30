@@ -67,12 +67,17 @@ Tapping any poster or person opens its page, so you can browse from title to act
 - **Trailers**: the old video host no longer serves them.
 - **Showtimes**: there is no free source, so the menu entries are removed.
 - **News, trivia, quotes, goofs**: there is no free source, so these sections stay hidden.
+- **Message boards, DVD & Blu-ray, Episode Recaps, On Tonight, Photo Galleries, Best Picture
+  Winners, featured lists**: their sources are gone, so the iPhone menus no longer list them.
+- **Born Today and Birthdays**: TMDB cannot look people up by birthday, so these are removed.
 - **Box Office dollar figures**: TMDB does not publish weekend grosses, so only the films are shown.
+- **First launch**: the home page's top rows start empty and fill in by themselves once the
+  live lists have loaded (up to about a minute the first time).
 
 ## Requirements
 
-- A jailbroken device on **iOS 6**. Tested on an **iPad** with iOS 6.1.3. The iPhone version of
-  the app is currently a work in progress.
+- A jailbroken device on **iOS 6**. Tested on an **iPad** and an **iPhone 4S**, both on
+  iOS 6.1.3.
 - The **IMDb 3.4.2** app, you can search one up or use veteris.
 - These packages from Cydia:
   - **Mobile Substrate**;
@@ -87,7 +92,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
 1. Build the package (see below), or use a release `.deb` if one is published.
 2. Copy it to the device and install it:
    ```sh
-   dpkg -i com.kerth.imdbrevival_1.4.1_iphoneos-arm.deb
+   dpkg -i com.kerth.imdbrevival_1.8.1_iphoneos-arm.deb
    ```
 3. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
 4. Close IMDb completely (double-press Home, swipe it away), then open it again.
