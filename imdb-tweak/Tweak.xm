@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"1.3.0"
+#define kBuildTag @"1.4.0"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -964,7 +964,8 @@ static NSDictionary *CachedTitleInfo(NSString *tconst) {
         // the home cache in 4.40: a cache fresher than the code that fills it is
         // stale.
         BOOL oldShape = ([[raw objectForKey:@"tmdbMeta"] intValue] < kTmdbMetaVersion) ||
-                        ![[raw objectForKey:@"tmdbRegion"] isEqual:Region()];
+                        ![[raw objectForKey:@"tmdbRegion"] isEqual:Region()] ||
+                        ([[raw objectForKey:@"tmdbKind"] isEqual:@"tv"] && ![raw objectForKey:@"tvSeasons"]);
         if (oldShape ||
             ([stamp respondsToSelector:@selector(longLongValue)] &&
              (long long)time(NULL) - [stamp longLongValue] > kTitleInfoTTL)) {
@@ -1282,6 +1283,11 @@ static void ApplyTitleInfoToTitleData(NSMutableDictionary *d, NSDictionary *info
         [d setObject:(own ? own : [reviews objectAtIndex:0]) forKey:@"user_comment"];
         [d setObject:[NSArray arrayWithObject:@"user_comments"] forKey:@"has"];
     }
+    // A series' seasons: with them the Episode Guide row shows.
+    NSArray *tvSeasons = [info objectForKey:@"tvSeasons"];
+    if ([tvSeasons isKindOfClass:[NSArray class]] && [tvSeasons count]) [d setObject:tvSeasons forKey:@"seasons"];
+    else [d removeObjectForKey:@"seasons"];
+
     // Your rating, from the device's ratings store (IMTitleUserData reads "user").
     NSDictionary *mine = RatingEntry(realT);
     if ([mine objectForKey:@"user_rating"]) {
@@ -1428,6 +1434,7 @@ static void ApplyTitleInfoToZuluBody(NSMutableDictionary *body, NSDictionary *in
     // Raw types the app knows: movie, tvSeries, tvMiniSeries, short, video, ...
     BOOL isTV = [[info objectForKey:@"tmdbKind"] isEqual:@"tv"];
     [base setObject:(isTV ? @"tvSeries" : @"movie") forKey:@"titleType"];
+    if ([info objectForKey:@"tvEpisodes"]) [base setObject:[info objectForKey:@"tvEpisodes"] forKey:@"numberOfEpisodes"];
     [body setObject:base forKey:@"base"];
 
     // Storyline and Details (IMGenre, IMTitleRelease, IMTitleRuntime, IMCertificate).
@@ -3371,6 +3378,7 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
         // recommended title carries a synthetic tconst (tt99/tt98 + TMDB id),
         // resolved only if it is opened.
         [*metaOut setObject:kind forKey:@"tmdbKind"];
+        [*metaOut setObject:[movieId stringValue] forKey:@"tmdbId"];
         NSString *detailsURL = [NSString stringWithFormat:
                                 @"https://api.themoviedb.org/3/%@/%@?append_to_response=recommendations,reviews,%@,watch/providers&api_key=%@",
                                 kind, [movieId stringValue],
@@ -3415,6 +3423,21 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
                       ? [[droot objectForKey:@"reviews"] objectForKey:@"results"] : nil;
             [*metaOut setObject:UserCommentsFromTmdbReviews(revs) forKey:@"reviews"];
             ApplyRegionalMeta(*metaOut, droot, kind);
+            // A series' seasons (specials and empty seasons left out) and its
+            // episode count: the Episode Guide row and its season picker.
+            if ([kind isEqualToString:@"tv"]) {
+                NSMutableArray *nums = [NSMutableArray array];
+                id seasons = [droot objectForKey:@"seasons"];
+                for (id se in ([seasons isKindOfClass:[NSArray class]] ? seasons : nil)) {
+                    if (![se isKindOfClass:[NSDictionary class]]) continue;
+                    int n = [[se objectForKey:@"season_number"] intValue];
+                    if (n > 0 && [[se objectForKey:@"episode_count"] intValue] > 0) [nums addObject:[NSNumber numberWithInt:n]];
+                }
+                [nums sortUsingSelector:@selector(compare:)];
+                [*metaOut setObject:nums forKey:@"tvSeasons"];
+                id ne = [droot objectForKey:@"number_of_episodes"];
+                if ([ne isKindOfClass:[NSNumber class]]) [*metaOut setObject:ne forKey:@"tvEpisodes"];
+            }
         }
     }
 
@@ -3986,7 +4009,56 @@ static id TmdbGetJSON(NSString *pathAndQuery) {
 // A synthetic tconst opened from a name page or a list: one /external_ids call,
 // cached for the launch. Returns the id unchanged when it is a real tconst, and
 // nil when TMDB knows no IMDb id for it.
+// Episodes have no id of ours until one is opened: each listed episode gets
+// tt97 + a counter, kept on disk with its series/season/episode so a tap after
+// a relaunch still resolves. Opening one asks TMDB for its IMDb id.
+static NSString *EpisodeRefsPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/imdb-revival-episodes.plist"];
+}
+static NSMutableDictionary *gEpisodeRefs = nil;
+
+static NSMutableDictionary *EpisodeRefsLocked(void) {
+    if (!gEpisodeRefs) {
+        NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:EpisodeRefsPath()];
+        gEpisodeRefs = [[NSMutableDictionary alloc] initWithDictionary:(disk ? disk : [NSDictionary dictionary])];
+    }
+    return gEpisodeRefs;
+}
+
+// "1399/1/3" -> "tt9700000042" (same answer every time).
+static NSString *EpisodeTconst(NSString *ref, BOOL *dirty) {
+    NSMutableDictionary *m = EpisodeRefsLocked();
+    NSString *have = [m objectForKey:ref];
+    if (have) return have;
+    NSString *t = [NSString stringWithFormat:@"tt97%08lu", (unsigned long)([m count] / 2 + 1)];
+    [m setObject:t forKey:ref];
+    [m setObject:ref forKey:t];
+    if (dirty) *dirty = YES;
+    return t;
+}
+
 static NSString *RealTconstFor(NSString *tconst) {
+    if ([tconst length] == 12 && [tconst hasPrefix:@"tt97"]) {
+        NSString *ref = nil;
+        @synchronized([NSMutableDictionary class]) { ref = [[[EpisodeRefsLocked() objectForKey:tconst] retain] autorelease]; }
+        NSArray *p = [ref componentsSeparatedByString:@"/"];
+        if ([p count] != 3) return nil;
+        EnsureNameState();
+        [gNameLock lock];
+        NSString *hit = [[[gSyntheticTitles objectForKey:tconst] retain] autorelease];
+        [gNameLock unlock];
+        if (hit) return [hit length] ? hit : nil;
+        id root = TmdbGetJSON([NSString stringWithFormat:@"tv/%@/season/%@/episode/%@/external_ids",
+                               [p objectAtIndex:0], [p objectAtIndex:1], [p objectAtIndex:2]]);
+        NSString *real = [root isKindOfClass:[NSDictionary class]] ? TmdbString(root, @"imdb_id") : nil;
+        if (![real hasPrefix:@"tt"]) real = nil;
+        if (root) {
+            [gNameLock lock];
+            [gSyntheticTitles setObject:(real ? real : @"") forKey:tconst];
+            [gNameLock unlock];
+        }
+        return real;
+    }
     NSString *movie = TmdbIdFromSynthetic(tconst, @"tt99");
     NSString *tv = movie ? nil : TmdbIdFromSynthetic(tconst, @"tt98");
     if (!movie && !tv) return tconst;
@@ -4257,6 +4329,8 @@ static NSString *ExtraRouteName(NSURLRequest *request) {
     if ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/title/"] &&
         [path hasSuffix:@"/plot"]) return @"title-plot";
     if ([host isEqualToString:@"app.imdb.com"] && [path isEqualToString:@"/moviegenre"]) return @"moviegenre";
+    if ([host isEqualToString:@"api.imdbws.com"] &&
+        [path rangeOfString:@"tv-episodes-v1.jstl"].location != NSNotFound) return @"tv-episodes";
     if ([host isEqualToString:@"api.imdbws.com"] && [path hasPrefix:@"/name/"] &&
         [path hasSuffix:@"/filmography"]) return @"name-filmography";
     if ([host isEqualToString:@"app.imdb.com"] &&
@@ -4543,6 +4617,102 @@ static NSData *RecommendationsBody(void) {
     NSDictionary *res = [NSDictionary dictionaryWithObjectsAndKeys:
                          ranked, @"recommendations", @"ur00000001", @"user_uconst", nil];
     return AppEnvelope(res);
+}
+
+// api.imdbws.com/template/imdb-ios-writable/tv-episodes-v1.jstl/render
+// ?tconst=&season=&start=&end= (IMTVEpisodesAppResponse, which reads the body
+// itself: seasonTitle, allSeasons, season, episodes, totalEpisodes, start, end).
+// `season` is the picker's index into allSeasons. One TMDB call per season,
+// kept for the launch.
+static NSMutableDictionary *gSeasonCache = nil;
+
+static NSData *TvEpisodesBody(NSURLRequest *request, NSString **errOut) {
+    NSString *asked = QueryValue(request, @"tconst");
+    NSString *real = RealTconstFor(asked);
+    NSDictionary *info = real ? FetchTitleInfo(real, NULL, errOut) : nil;
+    NSString *tvId = [info objectForKey:@"tmdbId"];
+    NSArray *seasons = [info objectForKey:@"tvSeasons"];
+    if (![tvId length] || ![seasons count]) {
+        if (errOut) *errOut = @"no seasons";
+        return nil;
+    }
+    NSInteger idx = [QueryValue(request, @"season") integerValue];
+    NSNumber *number = (idx >= 0 && idx < (NSInteger)[seasons count]) ? [seasons objectAtIndex:idx] : [seasons objectAtIndex:0];
+    NSString *key = [NSString stringWithFormat:@"%@/%@", tvId, number];
+
+    id root = nil;
+    @synchronized([NSMutableDictionary class]) {
+        if (!gSeasonCache) gSeasonCache = [[NSMutableDictionary alloc] init];
+        root = [[[gSeasonCache objectForKey:key] retain] autorelease];
+    }
+    if (!root) {
+        root = TmdbGetJSON([NSString stringWithFormat:@"tv/%@/season/%@", tvId, number]);
+        if ([root isKindOfClass:[NSDictionary class]]) {
+            @synchronized([NSMutableDictionary class]) { [gSeasonCache setObject:root forKey:key]; }
+        }
+    }
+    id eps = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"episodes"] : nil;
+    if (![eps isKindOfClass:[NSArray class]]) {
+        if (errOut) *errOut = @"tmdb: no season";
+        return nil;
+    }
+    NSMutableArray *episodes = [NSMutableArray array];
+    BOOL dirty = NO;
+    @synchronized([NSMutableDictionary class]) {
+        for (id e in eps) {
+            if (![e isKindOfClass:[NSDictionary class]]) continue;
+            NSNumber *en = [e objectForKey:@"episode_number"];
+            if (![en isKindOfClass:[NSNumber class]]) continue;
+            NSString *t = EpisodeTconst([NSString stringWithFormat:@"%@/%@/%@", tvId, number, en], &dirty);
+            NSMutableDictionary *ep = [NSMutableDictionary dictionary];
+            [ep setObject:[NSString stringWithFormat:@"/title/%@/", t] forKey:@"id"];
+            NSString *name = TmdbString(e, @"name");
+            [ep setObject:([name length] ? name : [NSString stringWithFormat:@"Episode %@", en]) forKey:@"title"];
+            [ep setObject:@"tvEpisode" forKey:@"titleType"];
+            [ep setObject:en forKey:@"episodeNumber"];
+            [ep setObject:number forKey:@"seasonNumber"];
+            NSString *air = TmdbString(e, @"air_date");
+            if ([air length] >= 10) {
+                [ep setObject:[air substringToIndex:10] forKey:@"releaseDate"];
+                [ep setObject:[NSNumber numberWithInt:[[air substringToIndex:4] intValue]] forKey:@"year"];
+            }
+            id va = [e objectForKey:@"vote_average"];
+            if ([va isKindOfClass:[NSNumber class]] && [va doubleValue] > 0) [ep setObject:va forKey:@"rating"];
+            NSString *still = TmdbFile(e, @"still_path");
+            if (still) [ep setObject:TmdbImage(still, 1280, 720) forKey:@"image"];
+            [episodes addObject:ep];
+        }
+        if (dirty) [EpisodeRefsLocked() writeToFile:EpisodeRefsPath() atomically:YES];
+    }
+
+    NSMutableDictionary *series = [NSMutableDictionary dictionary];
+    [series setObject:[NSString stringWithFormat:@"/title/%@/", asked] forKey:@"id"];
+    if ([info objectForKey:@"title"]) [series setObject:[info objectForKey:@"title"] forKey:@"title"];
+    [series setObject:@"tvSeries" forKey:@"titleType"];
+    NSNumber *year = ZuluNumber([info objectForKey:@"year"]);
+    if (year) [series setObject:year forKey:@"year"];
+
+    NSMutableDictionary *res = [NSMutableDictionary dictionary];
+    [res setObject:series forKey:@"seasonTitle"];
+    [res setObject:seasons forKey:@"allSeasons"];
+    [res setObject:number forKey:@"season"];
+    [res setObject:episodes forKey:@"episodes"];
+    [res setObject:[NSNumber numberWithUnsignedInteger:[episodes count]] forKey:@"totalEpisodes"];
+    [res setObject:[NSNumber numberWithInt:0] forKey:@"start"];
+    [res setObject:[NSNumber numberWithUnsignedInteger:[episodes count]] forKey:@"end"];
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"tvepisodes", @"event", ProbeISO8601(), @"ts",
+               (QueryValue(request, @"season") ? QueryValue(request, @"season") : @"(none)"), @"season_param",
+               number, @"season", [NSNumber numberWithUnsignedInteger:[episodes count]], @"episodes",
+               (QueryValue(request, @"start") ? QueryValue(request, @"start") : @""), @"start_param",
+               (QueryValue(request, @"end") ? QueryValue(request, @"end") : @""), @"end_param", nil]);
+
+    NSMutableDictionary *out = [NSMutableDictionary dictionaryWithDictionary:res];
+    [out setObject:res forKey:@"resource"];
+    [out setObject:res forKey:@"data"];
+    [out setObject:[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInt:21], @"serverTimeMs",
+                    @"imdb-revival-local", @"requestId", nil] forKey:@"@meta"];
+    [out setObject:[NSNumber numberWithLongLong:(long long)time(NULL) + 3600] forKey:@"exp"];
+    return [NSJSONSerialization dataWithJSONObject:out options:0 error:NULL];
 }
 
 static NSData *ImageListBody(NSURLRequest *request, NSString **errOut) {
@@ -5651,6 +5821,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         else if ([route isEqualToString:@"rating"]) body = RatingBody(request, &err);
         else if ([route isEqualToString:@"rating-history"]) body = RatingHistoryBody(request);
         else if ([route isEqualToString:@"recommendations"]) body = RecommendationsBody();
+        else if ([route isEqualToString:@"tv-episodes"]) body = TvEpisodesBody(request, &err);
     } @catch (NSException *e) {
         LogException(@"extraServe", e);
         body = nil;

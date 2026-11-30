@@ -21,6 +21,7 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
   - your region's age rating (MTRCB in the Philippines) and release date;
   - a **Watch Now** bar on the banner naming the services the title streams on in your
     region (can be switched off).
+- **TV series**: the Episode Guide with a season picker; each episode opens its own page.
 - **Actor pages**: banner, portrait, biography, birth details, Known For, photos, All Filmography
 - **Genres**: tap a genre for the top 50 films in it
 - **Charts** (new side bar section):
@@ -77,7 +78,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
 1. Build the package (see below), or use a release `.deb` if one is published.
 2. Copy it to the device and install it:
    ```sh
-   dpkg -i com.kerth.imdbrevival_1.3.0_iphoneos-arm.deb
+   dpkg -i com.kerth.imdbrevival_1.4.0_iphoneos-arm.deb
    ```
 3. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
 4. Close IMDb completely (double-press Home, swipe it away), then open it again.
