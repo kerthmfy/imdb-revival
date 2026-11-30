@@ -26,7 +26,7 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"1.2.3"
+#define kBuildTag @"1.3.0"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -1163,6 +1163,46 @@ static NSArray *AllRatingEntries(void) {
     }
 }
 
+// Your Letterboxd reviews, by real tconst: {text, date, rating}. Written by the
+// Letterboxd sync into its state file; read here for the title page's User
+// Reviews, where your review comes first.
+static NSString *LetterboxdStatePath(void);
+static NSString *LetterboxdUser(void);
+static NSString *ReviewSummary(NSString *text);
+static NSDictionary *gLbReviews = nil;
+
+static void SetLetterboxdReviews(NSDictionary *reviews) {
+    @synchronized([NSFileManager class]) {
+        [gLbReviews release];
+        gLbReviews = [reviews copy];
+    }
+}
+
+static NSDictionary *MyLetterboxdComment(NSString *tconst) {
+    if (![tconst length]) return nil;
+    NSString *user = LetterboxdUser();
+    if (!user) return nil;
+    NSDictionary *r = nil;
+    @synchronized([NSFileManager class]) {
+        if (!gLbReviews) {
+            NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:LetterboxdStatePath()];
+            gLbReviews = [([st objectForKey:@"reviews"] ? [st objectForKey:@"reviews"] : [NSDictionary dictionary]) copy];
+        }
+        r = [[[gLbReviews objectForKey:tconst] retain] autorelease];
+    }
+    NSString *text = [r objectForKey:@"text"];
+    if (![text length]) return nil;
+    NSMutableDictionary *c = [NSMutableDictionary dictionary];
+    [c setObject:user forKey:@"user_name"];
+    [c setObject:@"Letterboxd" forKey:@"user_location"];
+    [c setObject:text forKey:@"text"];
+    [c setObject:ReviewSummary(text) forKey:@"summary"];
+    [c setObject:@"G" forKey:@"status"];
+    if ([[r objectForKey:@"date"] length]) [c setObject:[r objectForKey:@"date"] forKey:@"date"];
+    if ([[r objectForKey:@"rating"] integerValue] > 0) [c setObject:[r objectForKey:@"rating"] forKey:@"user_rating"];
+    return c;
+}
+
 // The suggestion API knows five things: name, year, type, principal cast and
 // poster. Everything else in the fixture would be Fight Club's plot, quote and
 // reviews under another film's name, so those keys are emptied rather than
@@ -1234,13 +1274,16 @@ static void ApplyTitleInfoToTitleData(NSMutableDictionary *d, NSDictionary *info
 
     // User Reviews: the first TMDB review is the teaser, and `has` names the
     // list so the widget shows.
+    // A page opened by a synthetic id keeps the real one alongside.
+    NSString *realT = [info objectForKey:@"realTconst"] ? [info objectForKey:@"realTconst"] : [info objectForKey:@"tconst"];
     NSArray *reviews = [info objectForKey:@"reviews"];
-    if ([reviews isKindOfClass:[NSArray class]] && [reviews count]) {
-        [d setObject:[reviews objectAtIndex:0] forKey:@"user_comment"];
+    NSDictionary *own = MyLetterboxdComment(realT);
+    if (own || ([reviews isKindOfClass:[NSArray class]] && [reviews count])) {
+        [d setObject:(own ? own : [reviews objectAtIndex:0]) forKey:@"user_comment"];
         [d setObject:[NSArray arrayWithObject:@"user_comments"] forKey:@"has"];
     }
     // Your rating, from the device's ratings store (IMTitleUserData reads "user").
-    NSDictionary *mine = RatingEntry([info objectForKey:@"tconst"]);
+    NSDictionary *mine = RatingEntry(realT);
     if ([mine objectForKey:@"user_rating"]) {
         [d setObject:[NSDictionary dictionaryWithObjectsAndKeys:
                       [mine objectForKey:@"user_rating"], @"user_rating",
@@ -4341,6 +4384,8 @@ static NSData *UserReviewsBody(NSURLRequest *request, NSString **errOut) {
     NSDictionary *info = tconst ? FetchTitleInfo(tconst, NULL, errOut) : nil;
     NSArray *all = [[info objectForKey:@"reviews"] isKindOfClass:[NSArray class]]
                    ? [info objectForKey:@"reviews"] : [NSArray array];
+    NSDictionary *own = MyLetterboxdComment(tconst);
+    if (own) all = [[NSArray arrayWithObject:own] arrayByAddingObjectsFromArray:all];
     NSInteger start = QueryInt(request, @"start", 0), limit = QueryInt(request, @"limit", 25);
     return AppEnvelope([NSDictionary dictionaryWithObjectsAndKeys:
                         PageOf(all, start, limit), @"user_comments",
@@ -4944,6 +4989,55 @@ static NSString *FeedTag(NSString *item, NSString *tag) {
             stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
+// The review in an item's description: its <p> paragraphs minus the poster,
+// "Watched on ..." and the spoiler notice, as plain text. nil for a diary
+// entry without one.
+static NSString *FeedReview(NSString *item) {
+    NSRange a = [item rangeOfString:@"<![CDATA["];
+    NSRange b = [item rangeOfString:@"]]>"];
+    if (a.location == NSNotFound || b.location == NSNotFound || b.location < NSMaxRange(a)) return nil;
+    NSString *html = [item substringWithRange:NSMakeRange(NSMaxRange(a), b.location - NSMaxRange(a))];
+    NSMutableArray *paras = [NSMutableArray array];
+    for (NSString *chunk in [html componentsSeparatedByString:@"<p>"]) {
+        NSRange end = [chunk rangeOfString:@"</p>"];
+        if (end.location == NSNotFound) continue;
+        NSString *p = [chunk substringToIndex:end.location];
+        if ([p rangeOfString:@"<img"].location != NSNotFound) continue;
+        p = [p stringByReplacingOccurrencesOfString:@"<br />" withString:@"\n"];
+        p = [p stringByReplacingOccurrencesOfString:@"<br/>" withString:@"\n"];
+        // Tags out, entities decoded.
+        NSMutableString *t = [NSMutableString string];
+        BOOL inTag = NO;
+        for (NSUInteger i = 0; i < [p length]; i++) {
+            unichar c = [p characterAtIndex:i];
+            if (c == '<') inTag = YES;
+            else if (c == '>') inTag = NO;
+            else if (!inTag) [t appendFormat:@"%C", c];
+        }
+        NSDictionary *named = [NSDictionary dictionaryWithObjectsAndKeys:
+                               @"&", @"&amp;", @"<", @"&lt;", @">", @"&gt;", @"\"", @"&quot;",
+                               @"'", @"&#039;", @"'", @"&#39;", @" ", @"&nbsp;", nil];
+        for (NSString *k in named) [t replaceOccurrencesOfString:k withString:[named objectForKey:k]
+                                                           options:0 range:NSMakeRange(0, [t length])];
+        NSRange amp;
+        while ((amp = [t rangeOfString:@"&#"]).location != NSNotFound) {
+            NSRange semi = [t rangeOfString:@";" options:0 range:NSMakeRange(amp.location, MIN((NSUInteger)10, [t length] - amp.location))];
+            if (semi.location == NSNotFound) break;
+            NSString *num = [t substringWithRange:NSMakeRange(amp.location + 2, semi.location - amp.location - 2)];
+            unsigned int code = 0;
+            if ([num hasPrefix:@"x"]) [[NSScanner scannerWithString:[num substringFromIndex:1]] scanHexInt:&code];
+            else code = (unsigned int)[num intValue];
+            NSString *ch = (code > 0 && code < 0xD800) ? [NSString stringWithFormat:@"%C", (unichar)code] : @"";
+            [t replaceCharactersInRange:NSMakeRange(amp.location, semi.location - amp.location + 1) withString:ch];
+        }
+        NSString *clean = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![clean length] || [clean hasPrefix:@"Watched on "] ||
+            [clean isEqualToString:@"This review may contain spoilers."]) continue;
+        [paras addObject:clean];
+    }
+    return [paras count] ? [paras componentsJoinedByString:@"\n\n"] : nil;
+}
+
 // pubDate "Sat, 28 Nov 2026 02:58:51 +1300" -> the store's local
 // "yyyy-MM-ddTHH:mm:ss"; falls back to the watched date at midnight.
 static NSString *FeedRatingDate(NSString *item) {
@@ -4975,12 +5069,15 @@ static void SyncLetterboxd(void) {
             if ([[e objectForKey:@"source"] isEqualToString:@"letterboxd"]) SetRatingEntry([e objectForKey:@"tconst"], nil);
         }
         [state removeAllObjects];
+        SetLetterboxdReviews([NSDictionary dictionary]);
         if (user) [state setObject:user forKey:@"user"];
         [state writeToFile:LetterboxdStatePath() atomically:YES];
     }
     if (!user) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (!changed && now - [[state objectForKey:@"syncedAt"] doubleValue] < 30 * 60) return;
+    // v2 added reviews: one pass right away so earlier imports get theirs.
+    BOOL upgrade = [[state objectForKey:@"v"] intValue] < 2;
+    if (!changed && !upgrade && now - [[state objectForKey:@"syncedAt"] doubleValue] < 30 * 60) return;
 
     NSInteger status = 0;
     NSString *err = nil;
@@ -4997,6 +5094,8 @@ static void SyncLetterboxd(void) {
     // TMDB call ever.
     NSMutableDictionary *ids = [NSMutableDictionary dictionaryWithDictionary:
                                 ([state objectForKey:@"tconsts"] ? [state objectForKey:@"tconsts"] : [NSDictionary dictionary])];
+    NSMutableDictionary *reviews = [NSMutableDictionary dictionaryWithDictionary:
+                                    ([state objectForKey:@"reviews"] ? [state objectForKey:@"reviews"] : [NSDictionary dictionary])];
     NSMutableSet *done = [NSMutableSet set];
     NSUInteger imported = 0;
     NSArray *items = [xml componentsSeparatedByString:@"<item>"];
@@ -5007,24 +5106,38 @@ static void SyncLetterboxd(void) {
         // Newest first: a rewatch's latest rating is the one that counts.
         if (![movieId length] || [done containsObject:movieId]) continue;
         [done addObject:movieId];
-        if (stars <= 0) continue;
-        NSInteger rating = MAX(1, MIN(10, (NSInteger)lround(stars * 2)));
+        NSString *review = FeedReview(item);
+        if (stars <= 0 && !review) continue;
+        NSInteger rating = stars > 0 ? MAX(1, MIN(10, (NSInteger)lround(stars * 2))) : 0;
         NSString *date = FeedRatingDate(item);
 
         NSString *tconst = [ids objectForKey:movieId];
         NSDictionary *have = tconst ? RatingEntry(tconst) : nil;
-        if (have && [[have objectForKey:@"source"] isEqualToString:@"letterboxd"] &&
-            [[have objectForKey:@"user_rating"] integerValue] == rating) continue;
+        BOOL needRating = rating > 0 && !(have && [[have objectForKey:@"source"] isEqualToString:@"letterboxd"] &&
+                                          [[have objectForKey:@"user_rating"] integerValue] == rating);
 
         NSMutableDictionary *e = nil;
-        id r = TmdbGetJSON([NSString stringWithFormat:@"movie/%@", movieId]);
-        NSDictionary *t = AppTitleFromTmdb(r, @"movie");
-        if (!t) continue;
-        e = [NSMutableDictionary dictionaryWithDictionary:t];
-        NSString *real = TmdbString(r, @"imdb_id");
-        if ([real hasPrefix:@"tt"]) [e setObject:real forKey:@"tconst"];
-        tconst = [e objectForKey:@"tconst"];
-        [ids setObject:tconst forKey:movieId];
+        if (!tconst || needRating) {
+            id r = TmdbGetJSON([NSString stringWithFormat:@"movie/%@", movieId]);
+            NSDictionary *t = AppTitleFromTmdb(r, @"movie");
+            if (!t) continue;
+            e = [NSMutableDictionary dictionaryWithDictionary:t];
+            NSString *real = TmdbString(r, @"imdb_id");
+            if ([real hasPrefix:@"tt"]) [e setObject:real forKey:@"tconst"];
+            tconst = [e objectForKey:@"tconst"];
+            [ids setObject:tconst forKey:movieId];
+        }
+
+        // The newest entry for a film decides its review, including none.
+        if (review) {
+            NSString *watched = FeedTag(item, @"letterboxd:watchedDate");
+            if ([watched length] != 10) watched = [date length] >= 10 ? [date substringToIndex:10] : @"";
+            [reviews setObject:[NSDictionary dictionaryWithObjectsAndKeys:review, @"text", watched, @"date",
+                                [NSNumber numberWithInteger:rating], @"rating", nil] forKey:tconst];
+        } else {
+            [reviews removeObjectForKey:tconst];
+        }
+        if (!needRating || !e) continue;
 
         have = RatingEntry(tconst);
         if (have && ![[have objectForKey:@"source"] isEqualToString:@"letterboxd"] &&
@@ -5036,11 +5149,15 @@ static void SyncLetterboxd(void) {
         imported++;
     }
     [state setObject:ids forKey:@"tconsts"];
+    [state setObject:reviews forKey:@"reviews"];
+    [state setObject:[NSNumber numberWithInt:2] forKey:@"v"];
     [state setObject:[NSNumber numberWithDouble:now] forKey:@"syncedAt"];
     [state writeToFile:LetterboxdStatePath() atomically:YES];
     ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"letterboxd", @"event", ProbeISO8601(), @"ts",
                [NSNumber numberWithUnsignedInteger:[items count] - 1], @"entries",
-               [NSNumber numberWithUnsignedInteger:imported], @"imported", nil]);
+               [NSNumber numberWithUnsignedInteger:imported], @"imported",
+               [NSNumber numberWithUnsignedInteger:[reviews count]], @"reviews", nil]);
+    SetLetterboxdReviews(reviews);
 }
 
 // A run-loop callback is only delivered in a mode the client thread runs; default
@@ -5608,6 +5725,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     if (info && real && ![real isEqualToString:asked]) {
         NSMutableDictionary *m = [[info mutableCopy] autorelease];
         [m setObject:asked forKey:@"tconst"];
+        [m setObject:real forKey:@"realTconst"];
         info = m;
     }
     if (tconst) SetLastTitleTconst(tconst);
