@@ -91,7 +91,7 @@ Tapping any poster or person opens its page, so you can browse from title to act
    Or download the `.deb` from the [releases](https://github.com/kerthmfy/imdb-revival/releases)
    (or build it, see below), copy it to the device and install it:
    ```sh
-   dpkg -i com.kerth.imdbrevival_1.8.1_iphoneos-arm.deb
+   dpkg -i dev.kerthmfy.imdbrevival_1.8.2_iphoneos-arm.deb
    ```
 2. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
 3. Fully close IMDb completely, then open it again.
@@ -159,7 +159,7 @@ Needs [Theos](https://theos.dev) with the iOS 6.1 SDK, plus `ldid`.
 
 ```sh
 cd imdb-tweak
-make package FINALPACKAGE=1        # -> packages/com.kerth.imdbrevival_<version>_iphoneos-arm.deb
+make package FINALPACKAGE=1        # -> packages/dev.kerthmfy.imdbrevival_<version>_iphoneos-arm.deb
 ```
 
 The icon is drawn by `imdb-tweak/icon/make_icon.py` (needs Pillow).
