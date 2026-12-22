@@ -4,10 +4,6 @@
 
 A tweak that brings the **IMDb 3.4.2** app back to life on **iOS 6**.
 
-IMDb shut down the servers this old app talks to, today it opens to blank screens and
-errors. IMDb Revival answers the app's requests from inside the app itself, using
-**TMDB** and **OMDb's** databases, in the exact formats the app expects.
-
 ## What works
 
 - **Home screen**: hero carousel, Coming Soon, Now in Theaters, and Recommended for you
@@ -18,7 +14,7 @@ errors. IMDb Revival answers the app's requests from inside the app itself, usin
   - a Photos row, and full-screen photos;
   - You Might Also Like;
   - User Reviews from TMDB, and the Metascore from OMDb;
-  - your region's age rating (MTRCB in the Philippines) and release date;
+  - your region's age rating and release date;
   - a **Watch Now** bar on the banner naming the services the title streams on in your
     region (can be switched off).
 - **TV series**: the Episode Guide with a season picker. Each episode opens its own page with
@@ -93,14 +89,13 @@ Tapping any poster or person opens its page, so you can browse from title to act
    ```sh
    dpkg -i dev.kerthmfy.imdbrevival_1.8.2_iphoneos-arm.deb
    ```
-2. Open **Settings → IMDb Revival** and enter your OMDb and TMDB keys.
+2. Open **Settings → IMDb Revival** and enter your TMDB key.
 3. Fully close IMDb completely, then open it again.
 
 ## Settings
 
 | Setting | What it does |
 |---|---|
-| OMDb key | ratings, Metascore, plot, genres, runtime, certificate, release date, director, writers |
 | TMDB key | cast, photos, banners, actor pages, filmography, user reviews, recommendations, charts |
 | Region | the country for age ratings, release dates, where to watch and the home lists |
 | Show where to watch | the Watch Now bar on title banners |
@@ -125,8 +120,7 @@ instead, create one at [simkl.com/settings/developer](https://simkl.com/settings
 (a TV, device or mobile app, not a server app) and paste its Client ID in Settings.
 
 The first sync brings in your whole library (ratings, watchlist and watch history) within a
-minute of opening IMDb, with Simkl's posters. Changes and removals apply right away. Removing a title from the watchlist in IMDb removes it from Simkl only while it is still
-in Plan to Watch there, so a title you have since watched or rated keeps its history.
+minute of opening IMDb, with Simkl's posters. Changes and removals apply right away. Removing a title from the watchlist in IMDb removes it from Simkl only while it is still in Plan to Watch there, so a title you have since watched or rated keeps its history.
 
 ## How it works
 
@@ -162,25 +156,18 @@ cd imdb-tweak
 make package FINALPACKAGE=1        # -> packages/dev.kerthmfy.imdbrevival_<version>_iphoneos-arm.deb
 ```
 
-The icon is drawn by `imdb-tweak/icon/make_icon.py` (needs Pillow).
-
 ## Troubleshooting
 
 - **Blank pages or "error"**:
   - check that both keys are set in Settings and that TLSFix is installed;
   - then fully close and reopen IMDb.
-- **Something stopped working after reopening the app**: make sure the package is installed.
-  On devices without working Substrate, the background helper must be running
-  (`launchctl list | grep imdbrevival`).
 - **Reporting a bug**: turn on Logging, reproduce the problem, and attach
   `Documents/imdb-probe.jsonl` from the IMDb app's folder.
 
 ## Credits and legal
 
-Movie and person data come from [TMDB](https://www.themoviedb.org) and
-[OMDb](https://www.omdbapi.com). This product uses the TMDB API but is not endorsed or certified
+Movie and person data come from [TMDB](https://www.themoviedb.org). This product uses TMDB API but is not endorsed or certified
 by TMDB. Where-to-watch data is provided by [JustWatch](https://www.justwatch.com).
 
 Not affiliated with or endorsed by IMDb or Amazon. No app binaries are included. IMDb, the IMDb
-app and its data belong to IMDb.com, Inc. This is a hobby project to keep an app you already own
-working on old hardware.
+app and its data belong to IMDb.com, Inc.
