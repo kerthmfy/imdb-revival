@@ -1,8 +1,8 @@
 Package: dev.kerthmfy.imdbrevival
 Name: IMDb Revival
-Version: 1.8.2
+Version: 1.9.0
 Architecture: iphoneos-arm
-Description: Brings the IMDb 3.4.2 app back to life on iOS 6 (iPad and iPhone): home screen, title and actor pages, photos, cast and crew, genres and charts from TMDB and OMDb, plus ratings, watchlist and check-ins synced with Simkl and Letterboxd. Needs free OMDb and TMDB API keys (Settings > IMDb Revival). Uses the TMDB API but is not endorsed or certified by TMDB. Not affiliated with IMDb.
+Description: Brings the IMDb 3.4.2 app back to life on iOS 6 (iPad and iPhone): home screen, title and actor pages, photos, cast and crew, genres and charts from TMDB, with ratings, Metascore and native trailers from IMDb, plus ratings, watchlist and check-ins synced with Simkl or Trakt and Letterboxd. Needs a free TMDB API key (asked on first launch; Settings > IMDb Revival). Uses the TMDB API but is not endorsed or certified by TMDB. Not affiliated with IMDb.
 Maintainer: kerthfyadao
 Author: kerthfyadao
 Section: Tweaks

@@ -20,6 +20,10 @@ IMDbRevival_CFLAGS = -Wno-deprecated-declarations -marm
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
+# Settings > IMDb Revival > Run check.
+SUBPROJECTS += prefs
+include $(THEOS_MAKE_PATH)/aggregate.mk
+
 # Never hard-kill SpringBoard on this device (boot-loop risk on a 2011 iPad).
 # sbreload is graceful; SIGHUP is the fallback.
 # Theos' own signing step produced an unsigned dylib here (no LC_CODE_SIGNATURE),

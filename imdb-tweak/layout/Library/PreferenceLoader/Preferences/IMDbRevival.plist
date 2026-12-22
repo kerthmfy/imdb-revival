@@ -13,16 +13,8 @@
 	<array>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>label</key><string>API keys</string>
-			<key>footerText</key><string>Free keys: omdbapi.com/apikey.aspx and themoviedb.org/settings/api. Fields accept paste: text or email a key to yourself, then copy it. Relaunch IMDb after changing a key.</string>
-		</dict>
-		<dict>
-			<key>cell</key><string>PSEditTextCell</string>
-			<key>label</key><string>OMDb key</string>
-			<key>key</key><string>OMDbAPIKey</string>
-			<key>defaults</key><string>com.imdbrevival.settings</string>
-			<key>autoCaps</key><string>none</string>
-			<key>noAutoCorrect</key><true/>
+			<key>label</key><string>TMDB key</string>
+			<key>footerText</key><string>One free key from themoviedb.org/settings/api (API key, v3 auth). The first launch asks for it; fields accept paste, so text or email the key to yourself and copy it. Ratings and Metascore come from IMDb itself and need no key. Relaunch IMDb after changing this.</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSEditTextCell</string>
@@ -143,7 +135,7 @@
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>Storage</string>
-			<key>footerText</key><string>Saves posters and photos you have seen (up to 40 MB) so they load instantly next time. Turning it off deletes them the next time IMDb opens.</string>
+			<key>footerText</key><string>Saves posters and photos you have seen so they load instantly next time. Turning it off deletes them the next time IMDb opens. The size limit keeps the newest files and removes the oldest once it is passed.</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSSwitchCell</string>
@@ -151,6 +143,26 @@
 			<key>key</key><string>KeepImages</string>
 			<key>default</key><true/>
 			<key>defaults</key><string>com.imdbrevival.settings</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSLinkListCell</string>
+			<key>detail</key><string>PSListItemsController</string>
+			<key>label</key><string>Image cache limit</string>
+			<key>key</key><string>KeepImagesMB</string>
+			<key>default</key><string>40</string>
+			<key>defaults</key><string>com.imdbrevival.settings</string>
+			<key>validTitles</key>
+			<array>
+				<string>20 MB</string>
+				<string>40 MB</string>
+				<string>80 MB</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>20</string>
+				<string>40</string>
+				<string>80</string>
+			</array>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
@@ -168,7 +180,7 @@
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>Sync</string>
-			<key>footerText</key><string>Syncs your ratings, watchlist (Plan to Watch) and check-ins (watch history) both ways with Simkl each time IMDb opens. Choose Simkl, relaunch IMDb and enter the code it shows at simkl.com/pin. The Client ID is optional: leave it empty to use IMDb Revival's own, or paste the ID of your own Simkl app. Choosing None disconnects Simkl and removes its ratings and watchlist titles from this device.</string>
+			<key>footerText</key><string>Syncs ratings, the watchlist and check-ins both ways with Simkl or Trakt each time IMDb opens. Choose a service, relaunch IMDb and enter the code it shows (simkl.com/pin for Simkl; auth.trakt.tv/activate for Trakt). Simkl works with the Client ID left empty; Trakt needs the Client ID of your own API app from app.trakt.tv/settings/apps/api/new, with its secret and redirect URI only if it has them. Choosing None disconnects the service and removes its ratings and watchlist titles from this device.</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSLinkListCell</string>
@@ -181,12 +193,19 @@
 			<array>
 				<string>None</string>
 				<string>Simkl</string>
+				<string>Trakt</string>
 			</array>
 			<key>validValues</key>
 			<array>
 				<string>none</string>
 				<string>simkl</string>
+				<string>trakt</string>
 			</array>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>Simkl</string>
+			<key>footerText</key><string>Optional: paste the Client ID of your own Simkl app (simkl.com/settings/developer) instead of IMDb Revival's own.</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSEditTextCell</string>
@@ -198,8 +217,37 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>Trakt</string>
+			<key>footerText</key><string>Create an API app at app.trakt.tv/settings/apps/api/new and paste its Client ID here. The Client Secret and Redirect URI are optional: leave them empty unless your app has them (the default redirect is urn:ietf:wg:oauth:2.0:oob). Trakt's sign-in uses a code at the verification URL, not a browser.</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>label</key><string>Client ID</string>
+			<key>key</key><string>TraktClientID</string>
+			<key>defaults</key><string>com.imdbrevival.settings</string>
+			<key>autoCaps</key><string>none</string>
+			<key>noAutoCorrect</key><true/>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>label</key><string>Client Secret (optional)</string>
+			<key>key</key><string>TraktClientSecret</string>
+			<key>defaults</key><string>com.imdbrevival.settings</string>
+			<key>autoCaps</key><string>none</string>
+			<key>noAutoCorrect</key><true/>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSEditTextCell</string>
+			<key>label</key><string>Redirect URI (optional)</string>
+			<key>key</key><string>TraktRedirectURI</string>
+			<key>defaults</key><string>com.imdbrevival.settings</string>
+			<key>autoCaps</key><string>none</string>
+			<key>noAutoCorrect</key><true/>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>Diagnostics</string>
-			<key>footerText</key><string>Writes every request to the IMDb app's Documents/imdb-probe.jsonl. Leave off unless debugging; the file grows without limit.</string>
+			<key>footerText</key><string>Writes every request to the IMDb app's Documents/imdb-probe.jsonl. Leave off unless debugging: each file keeps the newest 2 MB and the previous one is kept as .1. Run check tests TLSFix, the TMDB key, IMDb ratings, the sync service and the caches on this device.</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSSwitchCell</string>
@@ -209,12 +257,24 @@
 			<key>defaults</key><string>com.imdbrevival.settings</string>
 		</dict>
 		<dict>
-			<key>cell</key><string>PSGroupCell</string>
-			<key>footerText</key><string>Movie and person data from TMDB and OMDb. This product uses the TMDB API but is not endorsed or certified by TMDB. Where-to-watch data by JustWatch. Not affiliated with IMDb.</string>
+			<key>cell</key><string>PSLinkCell</string>
+			<key>label</key><string>Run check</string>
+			<key>bundle</key><string>IMDbRevivalPrefs</string>
+			<key>detail</key><string>IMDbRevivalCheckController</string>
+			<key>isController</key><true/>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>footerText</key><string>IMDb Revival 1.8.1
+			<key>label</key><string>What's new in 1.9.0</string>
+			<key>footerText</key><string>Trailers play natively from IMDb's own videos on title pages and the home screen's top banner, on both iPhone and iPad. Only a free TMDB key is needed now: OMDb is gone, with ratings and Metascore coming from IMDb itself. First launch asks for your TMDB key and checks it. Trakt sync joins Simkl, search falls back to TMDB when IMDb's suggestion host is down, the Box Office chart shows lifetime grosses, and the image cache limit is yours to choose.</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>footerText</key><string>Movie and person data from TMDB; ratings and Metascore from IMDb. This product uses the TMDB API but is not endorsed or certified by TMDB. Where-to-watch data by JustWatch. Not affiliated with IMDb.</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>footerText</key><string>IMDb Revival 1.9.0
 Made with ♥ by kerthmfy
 github.com/kerthmfy/imdb-revival</string>
 			<key>footerAlignment</key><integer>1</integer>

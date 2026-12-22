@@ -26,10 +26,12 @@
 
 #import <Foundation/Foundation.h>
 
-#define kBuildTag @"1.8.1"
+#define kBuildTag @"1.9.0"
 #import <UIKit/UIWebView.h>
 #include <dlfcn.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <CoreFoundation/CFPreferences.h>
+#include <sys/stat.h>
 #include <objc/runtime.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
@@ -79,6 +81,14 @@ static void ProbeEmit(NSDictionary *fields) {
     [gLogLock lock];
     for (int i = 0; i < 2; i++) {
         if (!gLogPaths[i]) continue;
+        // A debugging log must not fill the app container: once a file passes
+        // 2 MB it is rotated to .1 (one old file kept) and a fresh one starts.
+        struct stat st;
+        if (stat([gLogPaths[i] UTF8String], &st) == 0 && st.st_size > 2 * 1024 * 1024) {
+            NSString *old = [gLogPaths[i] stringByAppendingString:@".1"];
+            unlink([old UTF8String]);
+            rename([gLogPaths[i] UTF8String], [old UTF8String]);
+        }
         FILE *f = fopen([gLogPaths[i] UTF8String], "a");
         if (!f) continue;
         fprintf(f, "%s\n", [line UTF8String]);
@@ -276,21 +286,31 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut, NSMutable
 // What `tmdbMeta` in a title cache entry records: which shape of TMDB answer the
 // entry holds. 1 = overview + backdrop (4.41), 2 = adds `stills` (4.48),
 // 3 = cast entries carry `tmdbId` (4.50), 4 = adds `tmdbKind`, `tagline` and
-// `similar` from the details request (4.51). An entry below the current value
-// is refetched once.
-#define kTmdbMetaVersion 8
+// `similar` from the details request (4.51). 9 = the fields OMDb used to supply
+// (title, year, type, poster, genres, runtime, released) come from what the
+// details request already returns, and rating/votes/metascore from IMDb's
+// GraphQL endpoint. 10 = adds `primaryVideos` (the trailer's signed playback
+// URLs) from that same GraphQL answer. An entry below the current value is
+// refetched once.
+#define kTmdbMetaVersion 10
 #define kTmdbStillsMax 12
 #define kHeroImagesMax 5
 static NSString *TitleInfoSource(void);
 static NSData *FetchHTTPS(NSURL *url, NSTimeInterval timeout, NSInteger *statusOut,
                           NSString **ctypeOut, NSString **errOut);
 static NSString *APIKey(NSString *name);
+static NSDictionary *RevivalSettings(void);
 static NSString *Region(void);
 static NSString *TmdbString(id root, NSString *key);
+static NSString *TmdbFile(id root, NSString *key);
+static NSMutableDictionary *EpisodeRefsLocked(void);
+static NSDictionary *TrailerResourceFromInfo(NSDictionary *info);
+static BOOL TrailerExpired(NSDictionary *info);
+static NSDictionary *FetchImdbVideos(NSString *tconst, NSString **errOut);
 static NSDictionary *TmdbImage(NSString *file, NSInteger width, NSInteger height);
 static NSArray *UpcomingMovies(void);
 static NSArray *ComingSoonGroupsFrom(NSArray *movies);
-static NSArray *HeroVideosFrom(NSArray *movies);
+static NSArray *HeroVideosFrom(NSArray *movies, BOOL allowNetwork);
 static NSData *ServeRoute(NSURLRequest *request, NSDictionary *titleInfo,
                           NSInteger *statusOut, NSString **routeOut, NSString **ctypeOut);
 static NSString *FirstWidgetTitleIn(id node);
@@ -458,6 +478,17 @@ static BOOL IsNameAuxRequest(NSURLRequest *request);
             method:@"GET" body:nil ctype:nil timeout:12 headers:browser];
     [self probeURL:@"https://api.graphql.imdb.com/" label:@"graphql-browser" bypassTweak:YES
             method:@"POST" body:gql ctype:@"application/json" timeout:12 headers:browser];
+    // The ratings query the tweak sends now, with the client name its web
+    // client sends: this is the probe that proves OMDb's replacement on the
+    // device (without the header the same POST is a 403 from CloudFront).
+    NSDictionary *gqlHeaders = [NSDictionary dictionaryWithObjectsAndKeys:
+                                @"imdb-web-next", @"x-imdb-client-name",
+                                @"US", @"x-imdb-user-country",
+                                @"en-US", @"x-imdb-user-language", nil];
+    NSData *gqlRating = [@"{\"query\":\"query { title(id: \\\"tt0133093\\\") { ratingsSummary { aggregateRating voteCount } metacritic { metascore { score } } } }\"}"
+                         dataUsingEncoding:NSUTF8StringEncoding];
+    [self probeURL:@"https://api.graphql.imdb.com/" label:@"graphql-ratings" bypassTweak:YES
+            method:@"POST" body:gqlRating ctype:@"application/json" timeout:12 headers:gqlHeaders];
     [gql release];
 
     // --- per-title path (3.8) -------------------------------------------------
@@ -488,8 +519,9 @@ static BOOL IsNameAuxRequest(NSURLRequest *request);
                 [d setObject:[starList componentsJoinedByString:@" | "] forKey:@"stars"];
             }
             if ([info objectForKey:@"poster"]) [d setObject:[info objectForKey:@"poster"] forKey:@"poster"];
-            // What OMDb added, so the log shows it without dumping the text.
+            // What the synopsis holds, so the log shows it without dumping the text.
             id plot = [info objectForKey:@"plot"];
+            if (![plot isKindOfClass:[NSString class]] || ![plot length]) plot = [info objectForKey:@"overview"];
             if ([plot isKindOfClass:[NSString class]]) {
                 [d setObject:[NSNumber numberWithUnsignedInteger:[plot length]] forKey:@"plot_len"];
             }
@@ -500,8 +532,15 @@ static BOOL IsNameAuxRequest(NSURLRequest *request);
             if ([genres isKindOfClass:[NSArray class]]) {
                 [d setObject:[genres componentsJoinedByString:@","] forKey:@"genres"];
             }
-            if ([info objectForKey:@"omdbError"]) {
-                [d setObject:[info objectForKey:@"omdbError"] forKey:@"omdb_error"];
+            if ([info objectForKey:@"imdbError"]) {
+                [d setObject:[info objectForKey:@"imdbError"] forKey:@"imdb_error"];
+            }
+            if ([info objectForKey:@"tmdbError"]) {
+                [d setObject:[info objectForKey:@"tmdbError"] forKey:@"tmdb_error"];
+            }
+            id pv = [info objectForKey:@"primaryVideos"];
+            if ([pv isKindOfClass:[NSArray class]]) {
+                [d setObject:[NSNumber numberWithUnsignedInteger:[pv count]] forKey:@"primary_videos"];
             }
         } else if (e) {
             [d setObject:e forKey:@"error"];
@@ -1074,7 +1113,7 @@ static NSString *TmdbAppImageURL(id img) {
     return ImageURLForApp((NSString *)img);
 }
 
-// TMDB directors or writers (tmdbDirectors / tmdbWriters), or OMDb's names
+// TMDB directors or writers (tmdbDirectors / tmdbWriters), or the title's names
 // when TMDB had none, as people the app can open: {name, nconst[, image,
 // job]}.
 static NSMutableArray *CrewPeople(NSDictionary *info, NSString *tmdbKey, NSString *namesKey) {
@@ -1375,7 +1414,7 @@ static NSDictionary *MyLetterboxdComment(NSString *tconst) {
 // poster. Everything else in the fixture would be Fight Club's plot, quote and
 // reviews under another film's name, so those keys are emptied rather than
 // kept. `has` gates whole widgets, so it is emptied with them.
-// The region's own rating, else OMDb's US one only when the region is the US:
+// The region's own rating, else the title's US one only when the region is the US:
 // a US "PG-13" on a Philippine page reads as an MTRCB rating, so it is left out.
 static NSString *CertificateFor(NSDictionary *info) {
     NSString *c = [info objectForKey:@"regionCert"];
@@ -1416,16 +1455,17 @@ static void ApplyTitleInfoToTitleData(NSMutableDictionary *d, NSDictionary *info
         [d setObject:[NSDictionary dictionary] forKey:k];
     }
     for (NSString *k in [NSArray arrayWithObjects:@"rating", @"num_votes", @"certificate",
-                         @"release_date", @"runtime", @"tagline", @"user_comment", @"trailer",
+                         @"release_date", @"runtime", @"tagline", @"user_comment",
                          @"metascore", nil]) {
         [d removeObjectForKey:k];
     }
+    NSDictionary *trailerRes = TrailerResourceFromInfo(info);
+    if (trailerRes) [d setObject:trailerRes forKey:@"trailer"];
+    else [d removeObjectForKey:@"trailer"];
 
     // --- the synopsis ---------------------------------------------------------
-    // OMDb's short plot first: one or two sentences, which is the shape the
-    // Overview row draws. TMDB's overview is the fallback — the /find answer the
-    // cast row already needs carries it — so a film OMDb knows nothing about
-    // gets text instead of an empty section.
+    // TMDB's overview, carried by the details answer the cast row already
+    // needs, is what the Overview row and the Storyline page draw.
     NSString *plot = [info objectForKey:@"plot"];
     if (![plot isKindOfClass:[NSString class]] || ![plot length]) {
         plot = [info objectForKey:@"overview"];
@@ -1547,8 +1587,8 @@ static NSString *ISODateFromOmdb(id v) {
     return [out stringFromDate:d];
 }
 
-// Metacritic as the app's IMMetacriticInfo: OMDb gives the Metascore but not
-// how many critics, so reviewCount is 0 (the widget's gate and wording are
+// Metacritic as the app's IMMetacriticInfo: IMDb's GraphQL gives the Metascore
+// but not how many critics, so reviewCount is 0 (the widget's gate and wording are
 // adjusted for that in the IMTitlePageMetascoreWidget hooks). No metacriticUrl:
 // metacritic.com does not load on iOS 6, and without a URL the Metacritic
 // screen leaves out its "See All Reviews" link.
@@ -1750,10 +1790,10 @@ static NSMutableDictionary *TitleWidgetsFromInfo(NSDictionary *info) {
                forKey:@"photos"];
     [widgets setObject:photos forKey:@"phtos"];
 
-    // Plot and genres come from OMDb, with TMDB's overview behind it; an absent
-    // value stays empty rather than borrowing the archived film's. Both spellings
-    // of the text are carried: the fixture uses `plot`, the maindetails model
-    // names the same field `outline`.
+    // Plot and genres come from TMDB; an absent value stays empty rather than
+    // borrowing the archived film's. Both spellings of the text are carried:
+    // the fixture uses `plot`, the maindetails model names the same field
+    // `outline`.
     NSString *plot = [info objectForKey:@"plot"];
     if (![plot isKindOfClass:[NSString class]] || ![plot length]) {
         plot = [info objectForKey:@"overview"];
@@ -1958,7 +1998,7 @@ static NSData *FullCreditsForInfo(NSDictionary *info) {
                            nil]];
     }
 
-    // OMDb knows the director for this film, so the section can be real instead
+    // TMDB knows the director for this film, so the section can be real instead
     // of the archived crew.
     NSArray *dirPeople = DirectorPeople(info);
     if ([dirPeople count]) {
@@ -2276,8 +2316,14 @@ static void ImageCachePut(NSString *key, NSData *body, NSString *ctype) {
 // trimmed once per launch to kImgDiskCap, oldest first. Kept apart from
 // URLCache, which every build bump empties. Settings > Keep images on device
 // (KeepImages, default on); switching it off deletes the folder.
-static const unsigned long long kImgDiskCap = 40ULL * 1024 * 1024;
-static const unsigned long long kImgDiskTrimTo = 30ULL * 1024 * 1024;
+// Settings > Keep images size (KeepImagesMB): 20, 40 (default) or 80 MB. The
+// trim below 75% of the cap leaves room for a photo session's new files.
+static unsigned long long ImageDiskLimit(void) {
+    id v = [RevivalSettings() objectForKey:@"KeepImagesMB"];
+    NSInteger mb = ([v respondsToSelector:@selector(integerValue)] ? [v integerValue] : 40);
+    if (mb != 20 && mb != 40 && mb != 80) mb = 40;
+    return (unsigned long long)mb * 1024ULL * 1024ULL;
+}
 
 static NSString *ImageDiskDir(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/imdb-revival-images"];
@@ -2336,12 +2382,14 @@ static void TrimImageDisk(void) {
                           [NSNumber numberWithUnsignedLongLong:[a fileSize]], @"size", nil]];
     }
     NSUInteger removed = 0;
-    if (total > kImgDiskCap) {
+    unsigned long long cap = ImageDiskLimit();
+    unsigned long long trimTo = cap - cap / 4;
+    if (total > cap) {
         [files sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
             return [[a objectForKey:@"date"] compare:[b objectForKey:@"date"]];
         }];
         for (NSDictionary *f in files) {
-            if (total <= kImgDiskTrimTo) break;
+            if (total <= trimTo) break;
             if ([fm removeItemAtPath:[f objectForKey:@"path"] error:NULL]) {
                 total -= [[f objectForKey:@"size"] unsignedLongLongValue];
                 removed++;
@@ -2351,7 +2399,8 @@ static void TrimImageDisk(void) {
     ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"imagedisk", @"event", ProbeISO8601(), @"ts",
                [NSNumber numberWithUnsignedInteger:[files count] - removed], @"files",
                [NSNumber numberWithUnsignedLongLong:total], @"bytes",
-               [NSNumber numberWithUnsignedInteger:removed], @"removed", nil]);
+               [NSNumber numberWithUnsignedInteger:removed], @"removed",
+               [NSNumber numberWithUnsignedLongLong:cap], @"cap", nil]);
 }
 
 // The Coming Soon row is its own route, not a homepage collection. Read out of
@@ -2697,6 +2746,129 @@ static NSData *RewriteImageHosts(NSData *body) {
     return [text dataUsingEncoding:NSUTF8StringEncoding];
 }
 
+// The query text the app typed, recovered from the suggestion path:
+// /suggests/<first>/<query>.json, where spaces arrive as underscores.
+static NSString *SuggestionQueryText(NSURLRequest *request) {
+    NSString *leaf = [[request.URL.path lastPathComponent] stringByDeletingPathExtension];
+    if (![leaf length]) return nil;
+    NSString *q = [leaf stringByReplacingOccurrencesOfString:@"_" withString:@" "];
+    NSString *decoded = [q stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    if (decoded) q = decoded;
+    q = [q stringByReplacingOccurrencesOfString:@"+" withString:@" "];
+    q = [q stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return [q length] ? q : nil;
+}
+
+static NSString *SuggEscape(NSString *v) {
+    return [(NSString *)CFURLCreateStringByAddingPercentEscapes(NULL, (CFStringRef)v, NULL,
+            CFSTR(":/?#[]@!$&'()*+,;= "), kCFStringEncodingUTF8) autorelease];
+}
+
+// When IMDb's suggestion host does not answer (no tlsfix, no network, or the
+// host itself retired), search comes from TMDB instead of stopping at the
+// archived fixture. The app parses exactly the JSONP body the old host
+// returns: imdb$<query>({d:[...]}), with the same entry keys (id, l, y, q,
+// qid, s, i). Every result carries a synthetic id (tt99/tt98 + TMDB id, nm99 +
+// TMDB id) that the title and name routes already resolve, so a result with no
+// IMDb id still opens. Returns nil when TMDB has no key or no answer; the
+// caller then falls back to the fixture.
+static NSData *TmdbSuggests(NSURLRequest *request, NSInteger *statusOut,
+                            NSString **ctypeOut, NSString **routeOut) {
+    NSString *key = APIKey(@"TMDBAPIKey");
+    NSString *q = SuggestionQueryText(request);
+    if (![key length] || ![q length]) return nil;
+    NSString *u = [NSString stringWithFormat:
+        @"https://api.themoviedb.org/3/search/multi?api_key=%@&query=%@&include_adult=false&language=en-US&page=1",
+        key, SuggEscape(q)];
+    NSData *body = FetchHTTPS([NSURL URLWithString:u], 8.0, NULL, NULL, NULL);
+    if (!body) return nil;
+    id root = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+    id results = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"results"] : nil;
+    if (![results isKindOfClass:[NSArray class]]) return nil;
+
+    NSMutableArray *entries = [NSMutableArray array];
+    for (id r in (NSArray *)results) {
+        if ([entries count] >= 15) break;
+        if (![r isKindOfClass:[NSDictionary class]]) continue;
+        NSString *media = TmdbString(r, @"media_type");
+        if ([media isEqualToString:@"person"]) {
+            NSString *nconst = SyntheticNconst([r objectForKey:@"id"]);
+            NSString *name = TmdbString(r, @"name");
+            if (![nconst length] || ![name length]) continue;
+            NSMutableDictionary *e = [NSMutableDictionary dictionary];
+            [e setObject:nconst forKey:@"id"];
+            [e setObject:name forKey:@"l"];
+            NSString *dept = TmdbString(r, @"known_for_department");
+            NSString *role = [dept isEqualToString:@"Directing"] ? @"Director"
+                           : ([dept isEqualToString:@"Writing"] ? @"Writer" : @"Actor");
+            id kfl = [r objectForKey:@"known_for"];
+            NSString *known = nil;
+            for (id k in ([kfl isKindOfClass:[NSArray class]] ? kfl : nil)) {
+                if (![k isKindOfClass:[NSDictionary class]]) continue;
+                NSString *kt = TmdbString(k, @"title");
+                if (![kt length]) kt = TmdbString(k, @"name");
+                if (![kt length]) continue;
+                NSString *kd = TmdbString(k, @"release_date");
+                if (![kd length]) kd = TmdbString(k, @"first_air_date");
+                if ([kd length] >= 4)
+                    known = [NSString stringWithFormat:@"%@, %@ (%@)", role, kt, [kd substringToIndex:4]];
+                else
+                    known = [NSString stringWithFormat:@"%@, %@", role, kt];
+                break;
+            }
+            if ([known length]) [e setObject:known forKey:@"s"];
+            NSString *profile = TmdbFile(r, @"profile_path");
+            NSDictionary *img = profile ? TmdbImage(profile, 185, 278) : nil;
+            if (img) {
+                [e setObject:[NSArray arrayWithObjects:[img objectForKey:@"url"],
+                               [img objectForKey:@"width"], [img objectForKey:@"height"], nil]
+                      forKey:@"i"];
+            }
+            [entries addObject:e];
+            continue;
+        }
+        BOOL tv = [media isEqualToString:@"tv"];
+        if (!tv && ![media isEqualToString:@"movie"]) continue;
+        NSString *tid = SyntheticTconst(tv ? @"tv" : @"movie", [r objectForKey:@"id"]);
+        NSString *title = TmdbString(r, @"title");
+        if (![title length]) title = TmdbString(r, @"name");
+        if (![tid length] || ![title length]) continue;
+        NSMutableDictionary *e = [NSMutableDictionary dictionary];
+        [e setObject:tid forKey:@"id"];
+        [e setObject:title forKey:@"l"];
+        NSString *date = TmdbString(r, @"release_date");
+        if (![date length]) date = TmdbString(r, @"first_air_date");
+        if ([date length] >= 4) {
+            NSString *yr = [date substringToIndex:4];
+            [e setObject:[NSNumber numberWithInteger:[yr integerValue]] forKey:@"y"];
+            [e setObject:(tv ? [NSString stringWithFormat:@"%@ TV Series", yr] : yr) forKey:@"tl"];
+        }
+        [e setObject:(tv ? @"TV series" : @"feature") forKey:@"q"];
+        [e setObject:(tv ? @"tvSeries" : @"movie") forKey:@"qid"];
+        NSString *poster = TmdbFile(r, @"poster_path");
+        NSDictionary *img = poster ? TmdbImage(poster, 336, 500) : nil;
+        if (img) {
+            [e setObject:[NSArray arrayWithObjects:[img objectForKey:@"url"],
+                           [img objectForKey:@"width"], [img objectForKey:@"height"], nil]
+                  forKey:@"i"];
+        }
+        [entries addObject:e];
+    }
+    if (![entries count]) return nil;
+
+    NSData *json = [NSJSONSerialization dataWithJSONObject:
+                    [NSDictionary dictionaryWithObject:entries forKey:@"d"] options:0 error:NULL];
+    if (!json) return nil;
+    NSString *inner = [[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] autorelease];
+    NSString *leaf = [[request.URL.path lastPathComponent] stringByDeletingPathExtension];
+    if (![leaf length]) leaf = @"x";
+    NSString *js = [NSString stringWithFormat:@"imdb$%@(%@)", leaf, inner];
+    if (statusOut) *statusOut = 200;
+    if (ctypeOut) *ctypeOut = @"application/javascript";
+    if (routeOut) *routeOut = @"tmdb-search";
+    return [js dataUsingEncoding:NSUTF8StringEncoding];
+}
+
 static NSData *FixtureSuggests(NSURLRequest *request, NSInteger *statusOut,
                                NSString **ctypeOut, NSString **routeOut) {
     if (routeOut) *routeOut = @"suggests.json";
@@ -2794,6 +2966,25 @@ static void StripOrientationGate(id node) {
 //  - sidebar Showtimes (no showtimes source) and Notifications (push is gone);
 //  - "More Like This", which duplicates the cast view's "You Might Also Like";
 //  - `showOnlyInOrientation`, which hid widgets in landscape.
+// The iPad title layout marks its Play Trailer widget as a VoiceOver-only
+// control ("voiceoverMustBeEnabled": true), so with VoiceOver off the widget
+// is created but never given data and no trailer button shows. Clearing the
+// flag gives the iPad the same button the iPhone layout already has.
+static void EnableTrailerWidget(id node) {
+    if ([node isKindOfClass:[NSMutableDictionary class]]) {
+        id cls = [node objectForKey:@"class"];
+        if ([cls isKindOfClass:[NSString class]] && [cls isEqualToString:@"IMTitlePagePlayTrailerWidget"]) {
+            id args = [node objectForKey:@"args"];
+            if ([args isKindOfClass:[NSMutableDictionary class]])
+                [(NSMutableDictionary *)args removeObjectForKey:@"voiceoverMustBeEnabled"];
+        }
+        for (id k in [NSArray arrayWithArray:[(NSDictionary *)node allKeys]])
+            EnableTrailerWidget([(NSDictionary *)node objectForKey:k]);
+    } else if ([node isKindOfClass:[NSMutableArray class]]) {
+        for (id v in (NSArray *)node) EnableTrailerWidget(v);
+    }
+}
+
 static void PruneDeadLayout(id data) {
     if (![data isKindOfClass:[NSMutableDictionary class]]) return;
     // "More Like This" repeats the cast view's built-in "You Might Also Like"
@@ -2811,7 +3002,10 @@ static void PruneDeadLayout(id data) {
         }];
         [(NSMutableArray *)sections removeObjectsAtIndexes:drop];
         StripOrientationGate(sections);
-        if ([page isEqualToString:@"title_page"]) InsertUserReviewsWidget(sections);
+        if ([page isEqualToString:@"title_page"]) {
+            InsertUserReviewsWidget(sections);
+            EnableTrailerWidget(sections);
+        }
         // No Known For row is inserted: once /name/<nconst>/filmography answers
         // (4.54), the page shows the app's own Known For beside the portrait,
         // and an inserted IMNamePageKnownForWidget was a second copy (4.52-4.54).
@@ -3251,11 +3445,12 @@ static NSURL *SuggestionURLForQuery(NSString *query) {
 
 #pragma mark - user-supplied API keys
 
-// Keys are never compiled in and never committed. This is a tweak, so whoever
-// installs it brings their own: put them in /Library/IMDbRevival/keys.plist as
-// { OMDbAPIKey, TMDBAPIKey }, or in the com.imdbrevival.settings preference
-// domain, which is where a settings pane would write them. A missing key simply
-// disables that source; the page degrades to what the suggestion API knows.
+// The one key the tweak needs is TMDB's; IMDb's own ratings and Metascore come
+// from its public GraphQL endpoint and need none. It is never compiled in and
+// never committed: put it in /Library/IMDbRevival/keys.plist as { TMDBAPIKey },
+// or in the com.imdbrevival.settings preference domain, which is where the
+// Settings pane writes it (and where the first-run alert saves it). A missing
+// key simply disables TMDB; the page degrades to what the suggestion API knows.
 static NSString * const kKeysPath = @"/Library/IMDbRevival/keys.plist";
 static NSMutableDictionary *gKeys = nil;
 
@@ -3263,8 +3458,8 @@ static NSMutableDictionary *gKeys = nil;
 // non-empty value: /Library/IMDbRevival/keys.plist (hand-written) and the
 // Settings pane's domain, com.imdbrevival.settings (PreferenceLoader writes
 // /var/mobile/Library/Preferences/com.imdbrevival.settings.plist). Keys:
-// OMDbAPIKey, TMDBAPIKey, Logging. Changing a value takes effect on the next
-// launch of IMDb.
+// TMDBAPIKey, Logging, and the rest of the Settings pane. Changing a value
+// takes effect on the next launch of IMDb, except a key saved by first launch.
 static NSDictionary *RevivalSettings(void) {
     if (gKeys) return gKeys;
     NSMutableDictionary *d = [[NSMutableDictionary alloc] init];
@@ -3309,122 +3504,348 @@ static NSString *Region(void) {
     return r;
 }
 
-#pragma mark - OMDb / TMDB (fills what the suggestion API cannot)
+#pragma mark - IMDb ratings, TMDB (fills what the suggestion API cannot)
 
-// "Keanu Reeves, Laurence Fishburne" -> two strings. OMDb uses the same shape.
-static NSMutableArray *SplitNames(NSString *s) {
-    NSMutableArray *out = [NSMutableArray array];
-    if (![s isKindOfClass:[NSString class]]) return out;
-    for (NSString *raw in [s componentsSeparatedByString:@","]) {
-        NSString *n = [raw stringByTrimmingCharactersInSet:
-                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([n length]) [out addObject:n];
+// The fields OMDb used to supply that TMDB has no equivalent of are the IMDb
+// rating, its vote count and the Metascore. IMDb's public GraphQL endpoint
+// answers all three by tconst and needs no key, only the client name its own
+// web client sends; without that header CloudFront answers 403 (measured from
+// the Mac, 2026-12-21). Films, series and episodes all answer here.
+#pragma mark - IMDb GraphQL: ratings, Metascore and trailers
+
+// A GraphQL field that is a LocalizedString ({ value: "..." }) or a plain
+// scalar. Returns the text or nil.
+static NSString *GraphqlValue(id root, NSString *field) {
+    if (![root isKindOfClass:[NSDictionary class]]) return nil;
+    id v = [root objectForKey:field];
+    if ([v isKindOfClass:[NSDictionary class]]) v = [v objectForKey:@"value"];
+    return SuggestionString(v);
+}
+
+static NSNumber *GraphqlNumber(id root, NSString *field) {
+    if (![root isKindOfClass:[NSDictionary class]]) return nil;
+    id v = [root objectForKey:field];
+    if ([v isKindOfClass:[NSDictionary class]]) v = [v objectForKey:@"value"];
+    if ([v isKindOfClass:[NSNumber class]]) return v;
+    if ([v isKindOfClass:[NSString class]] && [v length]) {
+        double d = [v doubleValue];
+        if (d != 0) return [NSNumber numberWithDouble:d];
     }
+    return nil;
+}
+
+// The `Expires=...` epoch of a signed IMDb video URL, or 0 when absent.
+// CloudFront puts it in the query string; the signature is useless after it.
+static long long URLExpiry(NSString *url) {
+    if (![url isKindOfClass:[NSString class]]) return 0;
+    NSRange r = [url rangeOfString:@"Expires="];
+    if (r.location == NSNotFound) return 0;
+    NSUInteger i = r.location + r.length;
+    long long n = 0;
+    NSUInteger digits = 0;
+    while (i < [url length] && digits < 12) {
+        unichar c = [url characterAtIndex:i];
+        if (c < '0' || c > '9') break;
+        n = n * 10 + (c - '0');
+        digits++;
+        i++;
+    }
+    return digits ? n : 0;
+}
+
+// primaryVideos -> [{id, name, description, runtime, expires, playback:
+// [{url, mimeType}]}], plus the earliest expiry. Written even when empty, so
+// the caller can tell "this title has no trailer" from a failed request.
+static void ParseImdbVideos(id title, NSMutableDictionary *out) {
+    if (![out isKindOfClass:[NSMutableDictionary class]]) return;
+    NSMutableArray *videos = [NSMutableArray array];
+    long long minExpiry = 0;
+    id pv = [title isKindOfClass:[NSDictionary class]] ? [title objectForKey:@"primaryVideos"] : nil;
+    id edges = [pv isKindOfClass:[NSDictionary class]] ? [pv objectForKey:@"edges"] : nil;
+    if ([edges isKindOfClass:[NSArray class]]) {
+        for (id e in (NSArray *)edges) {
+            id node = [e isKindOfClass:[NSDictionary class]] ? [e objectForKey:@"node"] : nil;
+            if (![node isKindOfClass:[NSDictionary class]]) continue;
+            NSString *vid = SuggestionString([node objectForKey:@"id"]);
+            if (![vid length]) continue;
+            NSMutableArray *play = [NSMutableArray array];
+            long long vexp = 0;
+            id urls = [node objectForKey:@"playbackURLs"];
+            if ([urls isKindOfClass:[NSArray class]]) {
+                for (id u in (NSArray *)urls) {
+                    if (![u isKindOfClass:[NSDictionary class]]) continue;
+                    NSString *url = SuggestionString([u objectForKey:@"url"]);
+                    NSString *mime = SuggestionString([u objectForKey:@"mimeType"]);
+                    if (![url length]) continue;
+                    [play addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                                      url, @"url", (mime ? mime : @""), @"mimeType", nil]];
+                    long long x = URLExpiry(url);
+                    if (x > 0 && (vexp == 0 || x < vexp)) vexp = x;
+                }
+            }
+            if (![play count]) continue;
+            NSMutableDictionary *v = [NSMutableDictionary dictionary];
+            [v setObject:vid forKey:@"id"];
+            NSString *name = GraphqlValue(node, @"name");
+            if ([name length]) [v setObject:name forKey:@"name"];
+            NSString *desc = GraphqlValue(node, @"description");
+            if ([desc length]) [v setObject:desc forKey:@"description"];
+            NSNumber *rt = GraphqlNumber(node, @"runtime");
+            if (rt) [v setObject:rt forKey:@"runtime"];
+            [v setObject:play forKey:@"playback"];
+            if (vexp > 0) {
+                [v setObject:[NSNumber numberWithLongLong:vexp] forKey:@"expires"];
+                if (minExpiry == 0 || vexp < minExpiry) minExpiry = vexp;
+            }
+            [videos addObject:v];
+        }
+    }
+    [out setObject:videos forKey:@"primaryVideos"];
+    if (minExpiry > 0) [out setObject:[NSNumber numberWithLongLong:minExpiry] forKey:@"trailerExpires"];
+    else [out removeObjectForKey:@"trailerExpires"];
+}
+
+// One IMDb GraphQL POST, the title object from its answer. The client name
+// header is what makes CloudFront answer 200 instead of 403.
+static id ImdbGraphqlTitle(NSString *query, NSString **errOut) {
+    NSDictionary *payload = [NSDictionary dictionaryWithObject:query forKey:@"query"];
+    NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:NULL];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://api.graphql.imdb.com/"]];
+    [req setTimeoutInterval:8.0];
+    [req setHTTPMethod:@"POST"];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:@"imdb-web-next" forHTTPHeaderField:@"x-imdb-client-name"];
+    [req setValue:Region() forHTTPHeaderField:@"x-imdb-user-country"];
+    [req setValue:@"en-US" forHTTPHeaderField:@"x-imdb-user-language"];
+    [req setHTTPBody:body];
+
+    NSInteger status = 0;
+    NSString *err = nil;
+    NSData *d = SendHTTPS(req, &status, NULL, &err);
+    if (!d || status != 200) {
+        if (errOut) *errOut = err ? err : [NSString stringWithFormat:@"imdb: status %ld", (long)status];
+        return nil;
+    }
+    id root = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+    id data = [root isKindOfClass:[NSDictionary class]] ? [root objectForKey:@"data"] : nil;
+    id title = [data isKindOfClass:[NSDictionary class]] ? [data objectForKey:@"title"] : nil;
+    if (![title isKindOfClass:[NSDictionary class]]) {
+        if (errOut) *errOut = @"imdb: no title";
+        return nil;
+    }
+    return title;
+}
+
+// The IMDb rating, votes, Metascore and primary videos (the trailer's signed
+// playback URLs) in one request. primaryVideos is what lets the app's own
+// trailer button play natively; the URLs are CloudFront-signed and expire in
+// about a day, which `trailerExpires` records.
+static NSMutableDictionary *FetchImdbGraphql(NSString *tconst, NSString **errOut) {
+    if (![tconst hasPrefix:@"tt"]) {
+        if (errOut) *errOut = @"imdb: not an id";
+        return nil;
+    }
+    // Synthetic ids (tt99/tt98/tt97 + TMDB id) are not IMDb ids.
+    if ([tconst length] == 12) {
+        if (errOut) *errOut = @"imdb: synthetic id";
+        return nil;
+    }
+    NSString *query = [NSString stringWithFormat:
+        @"query { title(id: \"%@\") { ratingsSummary { aggregateRating voteCount } "
+        @"metacritic { metascore { score } } primaryVideos { edges { node { id "
+        @"name { value } description { value } runtime { value } playbackURLs { url mimeType } } } } } }",
+        tconst];
+    id title = ImdbGraphqlTitle(query, errOut);
+    if (!title) return nil;
+
+    NSMutableDictionary *info = [NSMutableDictionary dictionaryWithObject:tconst forKey:@"tconst"];
+    id rs = [title objectForKey:@"ratingsSummary"];
+    id rating = [rs isKindOfClass:[NSDictionary class]] ? [rs objectForKey:@"aggregateRating"] : nil;
+    if ([rating isKindOfClass:[NSNumber class]] && [rating doubleValue] > 0)
+        [info setObject:rating forKey:@"rating"];
+    id votes = [rs isKindOfClass:[NSDictionary class]] ? [rs objectForKey:@"voteCount"] : nil;
+    if ([votes isKindOfClass:[NSNumber class]] && [votes longLongValue] > 0)
+        [info setObject:votes forKey:@"votes"];
+    id mc = [title objectForKey:@"metacritic"];
+    id ms = [mc isKindOfClass:[NSDictionary class]] ? [mc objectForKey:@"metascore"] : nil;
+    id score = [ms isKindOfClass:[NSDictionary class]] ? [ms objectForKey:@"score"] : nil;
+    if ([score isKindOfClass:[NSNumber class]] && [score intValue] > 0)
+        [info setObject:score forKey:@"metascore"];
+    ParseImdbVideos(title, info);
+    return [info count] > 1 ? info : nil;
+}
+
+// The same primaryVideos query alone: used to renew the signed trailer URLs
+// after they expire, without refetching the whole title.
+static NSDictionary *FetchImdbVideos(NSString *tconst, NSString **errOut) {
+    if (![tconst hasPrefix:@"tt"]) return nil;
+    if ([tconst length] == 12) return nil;
+    NSString *query = [NSString stringWithFormat:
+        @"query { title(id: \"%@\") { primaryVideos { edges { node { id name { value } "
+        @"description { value } runtime { value } playbackURLs { url mimeType } } } } } }",
+        tconst];
+    id title = ImdbGraphqlTitle(query, errOut);
+    if (!title) return nil;
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    ParseImdbVideos(title, out);
     return out;
 }
 
-static NSString *NotAvailable(id v) {
-    if (![v isKindOfClass:[NSString class]]) return nil;
-    NSString *s = [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (![s length] || [s isEqualToString:@"N/A"]) return nil;
-    return s;
+#pragma mark - trailers (primaryVideos -> the app's native player)
+
+// The signed trailer URLs are good for about a day. Refresh shortly before
+// they expire; an entry with no known expiry is left alone.
+static BOOL TrailerExpired(NSDictionary *info) {
+    if (![info isKindOfClass:[NSDictionary class]]) return NO;
+    id videos = [info objectForKey:@"primaryVideos"];
+    if (![videos isKindOfClass:[NSArray class]] || ![videos count]) return NO;
+    id exp = [info objectForKey:@"trailerExpires"];
+    long long e = [exp respondsToSelector:@selector(longLongValue)] ? [exp longLongValue] : 0;
+    if (e <= 0) return NO;
+    return (long long)time(NULL) > e - 900;
 }
 
-// "139 min" -> 8340 seconds; the 2012 runtime field is seconds.
-static NSNumber *RuntimeSeconds(NSString *s) {
-    if (![s isKindOfClass:[NSString class]]) return nil;
-    NSMutableString *digits = [NSMutableString string];
-    for (NSUInteger i = 0; i < [s length]; i++) {
-        unichar c = [s characterAtIndex:i];
-        if (c >= '0' && c <= '9') [digits appendFormat:@"%C", c];
-        else if ([digits length]) break;
+// One trailer: prefer a video named Official/Theatrical Trailer, then the
+// longest one (the main trailer, not a 30-second spot).
+static NSDictionary *BestTrailerVideo(NSDictionary *info) {
+    if (![info isKindOfClass:[NSDictionary class]]) return nil;
+    id videos = [info objectForKey:@"primaryVideos"];
+    if (![videos isKindOfClass:[NSArray class]] || ![videos count]) return nil;
+    NSDictionary *best = nil;
+    double bestScore = -1;
+    for (id v in (NSArray *)videos) {
+        if (![v isKindOfClass:[NSDictionary class]]) continue;
+        id rtv = [v objectForKey:@"runtime"];
+        double rt = [rtv respondsToSelector:@selector(doubleValue)] ? [rtv doubleValue] : 0;
+        id nv = [v objectForKey:@"name"];
+        NSString *name = [nv isKindOfClass:[NSString class]] ? [(NSString *)nv lowercaseString] : @"";
+        double score = rt;
+        if ([name rangeOfString:@"official trailer"].location != NSNotFound) score += 100000;
+        else if ([name rangeOfString:@"theatrical trailer"].location != NSNotFound) score += 90000;
+        else if ([name rangeOfString:@"trailer"].location != NSNotFound) score += 10000;
+        if (score > bestScore) { bestScore = score; best = v; }
     }
-    if (![digits length]) return nil;
-    return [NSNumber numberWithInt:[digits intValue] * 60];
+    return best;
 }
 
-// "2,323,146" -> 2323146
-static NSNumber *DigitNumber(NSString *s) {
-    if (![s isKindOfClass:[NSString class]]) return nil;
-    NSMutableString *digits = [NSMutableString string];
-    for (NSUInteger i = 0; i < [s length]; i++) {
-        unichar c = [s characterAtIndex:i];
-        if (c >= '0' && c <= '9') [digits appendFormat:@"%C", c];
+// The three encodings the app's player asks for by type: 0 = "iPhone 3G"
+// (480x270), 1 = "HD 480p" (854x480), 2 = "HD 720p" (1280x720). IMDb's MP4
+// variants are identified by the stable code in their path: dx9ykf = 480x270,
+// pgv4ql = 854x480, 8cjq25 = 1280x720 (all H.264 + AAC, iOS 6-safe); the HLS
+// master is the fallback when a variant is missing. Keyed by format name: the
+// title page's `trailer` resource reads it as a dictionary, and the home
+// hero turns its values into the IMZuluVideo `encodings` array.
+static NSDictionary *TrailerEncodingsFromBest(NSDictionary *best) {
+    if (![best isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *std = nil, *v480 = nil, *v720 = nil, *hls = nil, *anyMp4 = nil;
+    id play = [best objectForKey:@"playback"];
+    for (id p in ([play isKindOfClass:[NSArray class]] ? play : [NSArray array])) {
+        if (![p isKindOfClass:[NSDictionary class]]) continue;
+        NSString *url = [p objectForKey:@"url"];
+        if (![url isKindOfClass:[NSString class]] || ![url length]) continue;
+        NSString *mime = [p objectForKey:@"mimeType"];
+        mime = [mime isKindOfClass:[NSString class]] ? [mime lowercaseString] : @"";
+        if ([mime rangeOfString:@"mpegurl"].location != NSNotFound) {
+            if (!hls) hls = url;
+            continue;
+        }
+        if ([mime rangeOfString:@"mp4"].location == NSNotFound) continue;
+        if (!anyMp4) anyMp4 = url;
+        if ([url rangeOfString:@"-dx9ykf"].location != NSNotFound) { if (!std) std = url; }
+        else if ([url rangeOfString:@"-pgv4ql"].location != NSNotFound) { if (!v480) v480 = url; }
+        else if ([url rangeOfString:@"-8cjq25"].location != NSNotFound) { if (!v720) v720 = url; }
     }
-    if (![digits length]) return nil;
-    return [NSNumber numberWithLongLong:[digits longLongValue]];
+    if (!std) std = v480 ? v480 : (anyMp4 ? anyMp4 : hls);
+    if (!v480) v480 = std ? std : hls;
+    if (!v720) v720 = hls ? hls : v480;
+    if (!std || !v480 || !v720) return nil;
+
+    NSMutableDictionary *enc = [NSMutableDictionary dictionary];
+    [enc setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                    @"iPhone 3G", @"format", std, @"url", nil] forKey:@"iPhone 3G"];
+    [enc setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                    @"HD 480p", @"format", v480, @"url", nil] forKey:@"HD 480p"];
+    [enc setObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                    @"HD 720p", @"format", v720, @"url", nil] forKey:@"HD 720p"];
+    return enc;
 }
 
-// "31 Mar 1999" -> "1999-03-31"; anything else is left out rather than guessed.
-static NSString *ISO8601Date(NSString *s) {
-    if (![s isKindOfClass:[NSString class]] || ![s length]) return nil;
-    NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
-    [f setDateFormat:@"d MMM yyyy"];
-    [f setLocale:[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease]];
-    NSDate *d = [f dateFromString:s];
-    if (!d) return nil;
-    [f setDateFormat:@"yyyy-MM-dd"];
-    return [f stringFromDate:d];
+// The title's `trailer` resource in the 2012 shape (the same one the archived
+// title-auxiliary fixture carries). The app's IMTrailerVideo reads the three
+// encodings by format: "iPhone 3G" (standard), "HD 480p" and "HD 720p", and
+// IMMoviePlayerViewController plays the URL natively.
+static NSDictionary *TrailerResourceFromInfo(NSDictionary *info) {
+    if (![info isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *best = BestTrailerVideo(info);
+    if (!best) return nil;
+    id be = [best objectForKey:@"expires"];
+    long long bexp = [be respondsToSelector:@selector(longLongValue)] ? [be longLongValue] : 0;
+    if (bexp > 0 && (long long)time(NULL) > bexp - 60) return nil;   // expired; refresh should have run
+    NSDictionary *enc = TrailerEncodingsFromBest(best);
+    if (!enc) return nil;
+
+    NSString *tconst = [info objectForKey:@"tconst"];
+    NSString *title = [info objectForKey:@"title"];
+    NSString *year = [info objectForKey:@"year"];
+    NSString *type = [info objectForKey:@"type"];
+    if (![type isKindOfClass:[NSString class]] || ![type length]) type = @"feature";
+    NSDictionary *img = PosterImageFromInfo(info);
+    NSMutableDictionary *rel = [NSMutableDictionary dictionary];
+    if ([title isKindOfClass:[NSString class]] && [title length]) [rel setObject:title forKey:@"title"];
+    [rel setObject:type forKey:@"type"];
+    if ([tconst isKindOfClass:[NSString class]] && [tconst length]) [rel setObject:tconst forKey:@"title_id"];
+    if ([year isKindOfClass:[NSString class]] && [year length]) [rel setObject:year forKey:@"year"];
+    if (img) [rel setObject:img forKey:@"image"];
+
+    NSString *vid = [best objectForKey:@"id"];
+    if (![vid isKindOfClass:[NSString class]]) vid = @"";
+    NSString *vname = [best objectForKey:@"name"];
+    if (![vname isKindOfClass:[NSString class]] || ![vname length]) vname = @"Trailer";
+    NSString *vdesc = [best objectForKey:@"description"];
+    if (![vdesc isKindOfClass:[NSString class]] || ![vdesc length]) {
+        vdesc = ([title isKindOfClass:[NSString class]] && [title length])
+                ? [NSString stringWithFormat:@"Trailer for %@", title] : @"Trailer";
+    }
+    NSNumber *rt = [best objectForKey:@"runtime"];
+    if (![rt isKindOfClass:[NSNumber class]]) rt = nil;
+
+    NSMutableDictionary *res = [NSMutableDictionary dictionary];
+    [res setObject:@"mobile.media.video" forKey:@"@type"];
+    [res setObject:vid forKey:@"id"];
+    [res setObject:vname forKey:@"title"];
+    [res setObject:vdesc forKey:@"description"];
+    [res setObject:@"Trailer" forKey:@"content_type"];
+    if (rt) [res setObject:[NSNumber numberWithInt:[rt intValue]] forKey:@"duration_seconds"];
+    [res setObject:enc forKey:@"encodings"];
+    [res setObject:rel forKey:@"relatedTitle"];
+    NSDictionary *slate = nil;
+    NSString *backdrop = [info objectForKey:@"backdrop"];
+    if ([backdrop isKindOfClass:[NSString class]] && [backdrop length])
+        slate = TmdbImage(backdrop, 1280, 720);
+    if (!slate) slate = img;
+    if (slate) [res setObject:[NSArray arrayWithObject:slate] forKey:@"slates"];
+
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:
+               @"trailer", @"event",
+               ([tconst isKindOfClass:[NSString class]] ? tconst : @""), @"tconst",
+               vid, @"video",
+               vname, @"name",
+               [NSNumber numberWithUnsignedInteger:[enc count]], @"formats",
+               (rt ? rt : [NSNumber numberWithInt:0]), @"runtime",
+               ProbeISO8601(), @"ts",
+               [NSNumber numberWithInt:(int)getpid()], @"pid", nil]);
+    return res;
 }
 
-// OMDb answers by IMDb id alone, so it also rescues an id the suggestion API
-// does not know. Returns nil when there is no key, no network, or no record.
-static NSMutableDictionary *FetchOmdbInfo(NSString *tconst, NSString **errOut) {
-    NSString *key = APIKey(@"OMDbAPIKey");
-    if (!key) {
-        if (errOut) *errOut = @"no OMDb key";
-        return nil;
-    }
-    NSString *u = [NSString stringWithFormat:
-                   @"https://www.omdbapi.com/?i=%@&plot=short&apikey=%@", tconst, key];
-    NSData *body = FetchHTTPS([NSURL URLWithString:u], 8.0, NULL, NULL, errOut);
-    if (!body) return nil;
-
-    id root = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
-    if (![root isKindOfClass:[NSDictionary class]]) {
-        if (errOut) *errOut = @"omdb: not json";
-        return nil;
-    }
-    if (![[root objectForKey:@"Response"] isEqualToString:@"True"]) {
-        if (errOut) *errOut = [NSString stringWithFormat:@"omdb: %@",
-                               [root objectForKey:@"Error"] ? [root objectForKey:@"Error"] : @"not found"];
-        return nil;
-    }
-
-    NSMutableDictionary *info = [NSMutableDictionary dictionaryWithObject:tconst forKey:@"tconst"];
-    NSString *v = nil;
-    if ((v = NotAvailable([root objectForKey:@"Title"]))) [info setObject:v forKey:@"title"];
-    if ((v = NotAvailable([root objectForKey:@"Year"]))) {
-        [info setObject:([v length] > 4 ? [v substringToIndex:4] : v) forKey:@"year"];
-    }
-    if ((v = NotAvailable([root objectForKey:@"Type"]))) [info setObject:v forKey:@"type"];
-    if ((v = NotAvailable([root objectForKey:@"Rated"]))) [info setObject:v forKey:@"certificate"];
-    if ((v = NotAvailable([root objectForKey:@"Plot"]))) [info setObject:v forKey:@"plot"];
-    if ((v = NotAvailable([root objectForKey:@"Poster"]))) [info setObject:v forKey:@"poster"];
-
-    if ((v = NotAvailable([root objectForKey:@"Genre"]))) [info setObject:SplitNames(v) forKey:@"genres"];
-    if ((v = NotAvailable([root objectForKey:@"Director"]))) [info setObject:SplitNames(v) forKey:@"directors"];
-    if ((v = NotAvailable([root objectForKey:@"Writer"]))) [info setObject:SplitNames(v) forKey:@"writers"];
-    if ((v = NotAvailable([root objectForKey:@"Actors"]))) [info setObject:SplitNames(v) forKey:@"stars"];
-    if ((v = NotAvailable([root objectForKey:@"Released"]))) {
-        NSString *iso = ISO8601Date(v);
-        if (iso) [info setObject:iso forKey:@"released"];
-    }
-    if ((v = NotAvailable([root objectForKey:@"Runtime"]))) {
-        NSNumber *secs = RuntimeSeconds(v);
-        if (secs) [info setObject:secs forKey:@"runtime"];
-    }
-    if ((v = NotAvailable([root objectForKey:@"imdbVotes"]))) {
-        NSNumber *n = DigitNumber(v);
-        if (n) [info setObject:n forKey:@"votes"];
-    }
-    if ((v = NotAvailable([root objectForKey:@"imdbRating"]))) {
-        [info setObject:[NSNumber numberWithDouble:[v doubleValue]] forKey:@"rating"];
-    }
-    if ((v = NotAvailable([root objectForKey:@"Metascore"])) && [v intValue] > 0) {
-        [info setObject:[NSNumber numberWithInt:[v intValue]] forKey:@"metascore"];
-    }
-    return info;
+// A TMDB file name (poster_path, backdrop_path) -> the URL the app asks for.
+// Posters and stills are parked under /images/tmdb/ on the image host, which
+// the image route relays at the width the app draws.
+static NSString *TmdbFileURL(NSString *file) {
+    if (![file isKindOfClass:[NSString class]] || ![file length]) return nil;
+    if ([file hasPrefix:@"/"]) file = [file substringFromIndex:1];
+    if (![file length]) return nil;
+    return [@"http://ia.media-imdb.com/images/tmdb/" stringByAppendingString:file];
 }
 
 // TMDB user reviews in the app's IMUserComment shape (user_name, date as
@@ -3480,7 +3901,8 @@ static NSArray *UserCommentsFromTmdbReviews(id results) {
 // The chosen region's slice of the details answer: certificate (MTRCB "R-13"
 // in PH), release date (first theatrical, else digital) and the streaming
 // services (flatrate, in TMDB's display order; data by JustWatch). Absent
-// values stay absent and OMDb's US ones are used.
+// values stay absent: the details page shows no certificate or date rather than
+// guessing another region's.
 static void ApplyRegionalMeta(NSMutableDictionary *meta, id droot, NSString *kind) {
     NSString *R = Region();
     [meta setObject:R forKey:@"tmdbRegion"];
@@ -3539,60 +3961,100 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
         if (errOut) *errOut = @"no TMDB key";
         return nil;
     }
-    NSString *find = [NSString stringWithFormat:
-                      @"https://api.themoviedb.org/3/find/%@?external_source=imdb_id&api_key=%@",
-                      tconst, key];
-    NSData *body = FetchHTTPS([NSURL URLWithString:find], 8.0, NULL, NULL, errOut);
-    if (!body) return nil;
-    id root = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
-    // /find answers with movie_results and tv_results side by side, and a series
-    // only ever appears under tv_results. That is why films got a cast and every
-    // series answered "tmdb: no movie_result" — tt0412142, tt11198330, tt15677150
-    // and tt8416494 in the 4.25 log — leaving the cast row empty.
-    NSString *kind = @"movie";
+
+    NSString *kind = nil;
     id picked = nil;
-    if ([root isKindOfClass:[NSDictionary class]]) {
-        id movies = [root objectForKey:@"movie_results"];
-        id shows = [root objectForKey:@"tv_results"];
-        // An episode's IMDb id lands under tv_episode_results, with its show
-        // id and numbers: its own credits (regulars plus guest stars) and stills.
-        id episodes = [root objectForKey:@"tv_episode_results"];
-        if ([movies isKindOfClass:[NSArray class]] && [movies count]) {
-            picked = [movies objectAtIndex:0];
-        } else if ([shows isKindOfClass:[NSArray class]] && [shows count]) {
-            picked = [shows objectAtIndex:0];
-            kind = @"tv";
-        } else if ([episodes isKindOfClass:[NSArray class]] && [episodes count]) {
-            picked = [episodes objectAtIndex:0];
+    NSString *syntheticPath = nil;
+    // A synthetic id already names a TMDB title: tt99 + movie id, tt98 + series
+    // id, tt97 + a stored episode ref. No /find request exists for those (they
+    // are not IMDb ids), so the page is built straight from the TMDB id it
+    // carries. This is what lets a search result with no IMDb id still open.
+    if ([tconst length] == 12 && [tconst hasPrefix:@"tt99"]) {
+        NSString *sid = TmdbIdFromSynthetic(tconst, @"tt99");
+        if (sid) { kind = @"movie"; syntheticPath = [NSString stringWithFormat:@"movie/%@", sid]; }
+    } else if ([tconst length] == 12 && [tconst hasPrefix:@"tt98"]) {
+        NSString *sid = TmdbIdFromSynthetic(tconst, @"tt98");
+        if (sid) { kind = @"tv"; syntheticPath = [NSString stringWithFormat:@"tv/%@", sid]; }
+    } else if ([tconst length] == 12 && [tconst hasPrefix:@"tt97"]) {
+        NSString *ref = nil;
+        @synchronized([NSMutableDictionary class]) {
+            ref = [[[EpisodeRefsLocked() objectForKey:tconst] retain] autorelease];
+        }
+        NSArray *p = [ref componentsSeparatedByString:@"/"];
+        if ([p count] == 3) {
             kind = @"episode";
+            syntheticPath = [NSString stringWithFormat:@"tv/%@/season/%@/episode/%@",
+                              [p objectAtIndex:0], [p objectAtIndex:1], [p objectAtIndex:2]];
         }
     }
-    if (!picked) {
-        if (errOut) *errOut = @"tmdb: no movie or tv result";
-        return nil;
-    }
-    if (metaOut) {
-        NSMutableDictionary *meta = [NSMutableDictionary dictionary];
-        NSString *overview = TmdbString(picked, @"overview");
-        if ([overview length]) [meta setObject:overview forKey:@"overview"];
-        NSString *backdrop = TmdbString(picked, [kind isEqualToString:@"episode"] ? @"still_path" : @"backdrop_path");
-        if ([backdrop hasPrefix:@"/"]) backdrop = [backdrop substringFromIndex:1];
-        if ([backdrop length]) [meta setObject:backdrop forKey:@"backdrop"];
-        *metaOut = meta;
+
+    if (!kind) {
+        NSString *find = [NSString stringWithFormat:
+                          @"https://api.themoviedb.org/3/find/%@?external_source=imdb_id&api_key=%@",
+                          tconst, key];
+        NSData *body = FetchHTTPS([NSURL URLWithString:find], 8.0, NULL, NULL, errOut);
+        if (!body) return nil;
+        id root = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+        // /find answers with movie_results and tv_results side by side, and a
+        // series only ever appears under tv_results. That is why films got a
+        // cast and every series answered "tmdb: no movie_result" — tt0412142,
+        // tt11198330, tt15677150 and tt8416494 in the 4.25 log — leaving the
+        // cast row empty.
+        kind = @"movie";
+        if ([root isKindOfClass:[NSDictionary class]]) {
+            id movies = [root objectForKey:@"movie_results"];
+            id shows = [root objectForKey:@"tv_results"];
+            // An episode's IMDb id lands under tv_episode_results, with its
+            // show id and numbers: its own credits (regulars plus guests).
+            id episodes = [root objectForKey:@"tv_episode_results"];
+            if ([movies isKindOfClass:[NSArray class]] && [movies count]) {
+                picked = [movies objectAtIndex:0];
+            } else if ([shows isKindOfClass:[NSArray class]] && [shows count]) {
+                picked = [shows objectAtIndex:0];
+                kind = @"tv";
+            } else if ([episodes isKindOfClass:[NSArray class]] && [episodes count]) {
+                picked = [episodes objectAtIndex:0];
+                kind = @"episode";
+            }
+        }
+        if (!picked) {
+            if (errOut) *errOut = @"tmdb: no movie or tv result";
+            return nil;
+        }
     }
 
-    id movieId = [picked objectForKey:@"id"];
-    if (![movieId respondsToSelector:@selector(stringValue)]) return nil;
-    // The TMDB path every request below is made on.
-    NSString *tmdbPath = [NSString stringWithFormat:@"%@/%@", kind, [movieId stringValue]];
     BOOL isEpisode = [kind isEqualToString:@"episode"];
-    if (isEpisode) {
-        id show = [picked objectForKey:@"show_id"];
-        id sn = [picked objectForKey:@"season_number"], en = [picked objectForKey:@"episode_number"];
-        if (![show respondsToSelector:@selector(stringValue)] || ![sn respondsToSelector:@selector(stringValue)] ||
-            ![en respondsToSelector:@selector(stringValue)]) return nil;
-        tmdbPath = [NSString stringWithFormat:@"tv/%@/season/%@/episode/%@",
-                    [show stringValue], [sn stringValue], [en stringValue]];
+    BOOL isTV = [kind isEqualToString:@"tv"];
+    // The TMDB path every request below is made on.
+    NSString *tmdbPath = syntheticPath;
+    if (!tmdbPath) {
+        if (isEpisode) {
+            id show = [picked objectForKey:@"show_id"];
+            id sn = [picked objectForKey:@"season_number"], en = [picked objectForKey:@"episode_number"];
+            if (![show respondsToSelector:@selector(stringValue)] || ![sn respondsToSelector:@selector(stringValue)] ||
+                ![en respondsToSelector:@selector(stringValue)]) return nil;
+            tmdbPath = [NSString stringWithFormat:@"tv/%@/season/%@/episode/%@",
+                        [show stringValue], [sn stringValue], [en stringValue]];
+        } else {
+            id movieId = [picked objectForKey:@"id"];
+            if (![movieId respondsToSelector:@selector(stringValue)]) return nil;
+            tmdbPath = [NSString stringWithFormat:@"%@/%@", kind, [movieId stringValue]];
+        }
+    }
+
+    if (metaOut) {
+        NSMutableDictionary *meta = [NSMutableDictionary dictionary];
+        [meta setObject:kind forKey:@"tmdbKind"];
+        // The /find answer carries these already for a movie or series; the
+        // details request below overwrites them with the same fields.
+        if ([picked isKindOfClass:[NSDictionary class]]) {
+            NSString *overview = TmdbString(picked, @"overview");
+            if ([overview length]) [meta setObject:overview forKey:@"overview"];
+            NSString *backdrop = TmdbString(picked, isEpisode ? @"still_path" : @"backdrop_path");
+            if ([backdrop hasPrefix:@"/"]) backdrop = [backdrop substringFromIndex:1];
+            if ([backdrop length]) [meta setObject:backdrop forKey:@"backdrop"];
+        }
+        *metaOut = meta;
     }
 
     // The title page's Photos row: TMDB's wide stills for the same id. Kept as
@@ -3628,17 +4090,70 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
 
         // Details with recommendations: the tagline and More Like This. Each
         // recommended title carries a synthetic tconst (tt99/tt98 + TMDB id),
-        // resolved only if it is opened.
+        // resolved only if it is opened. The same answer carries the fields
+        // OMDb used to supply (title, year, type, poster, genres, runtime,
+        // released, regional certificate), filled below.
         [*metaOut setObject:kind forKey:@"tmdbKind"];
-        [*metaOut setObject:[movieId stringValue] forKey:@"tmdbId"];
+        if ([picked isKindOfClass:[NSDictionary class]]) {
+            id pid = [picked objectForKey:@"id"];
+            if ([pid respondsToSelector:@selector(stringValue)]) [*metaOut setObject:[pid stringValue] forKey:@"tmdbId"];
+        } else {
+            NSString *sid = TmdbIdFromSynthetic(tconst, @"tt99");
+            if (!sid) sid = TmdbIdFromSynthetic(tconst, @"tt98");
+            if (sid) [*metaOut setObject:sid forKey:@"tmdbId"];
+        }
         NSString *detailsURL = isEpisode
             ? [NSString stringWithFormat:@"https://api.themoviedb.org/3/%@?api_key=%@", tmdbPath, key]
             : [NSString stringWithFormat:
                @"https://api.themoviedb.org/3/%@?append_to_response=recommendations,reviews,%@,watch/providers&api_key=%@",
-               tmdbPath, ([kind isEqualToString:@"tv"] ? @"content_ratings" : @"release_dates"), key];
+               tmdbPath, (isTV ? @"content_ratings" : @"release_dates"), key];
         NSData *dbody = FetchHTTPS([NSURL URLWithString:detailsURL], 8.0, NULL, NULL, NULL);
         id droot = dbody ? [NSJSONSerialization JSONObjectWithData:dbody options:0 error:NULL] : nil;
         if ([droot isKindOfClass:[NSDictionary class]]) {
+            NSString *title = TmdbString(droot, (isTV || isEpisode) ? @"name" : @"title");
+            if ([title length]) [*metaOut setObject:title forKey:@"title"];
+            [*metaOut setObject:(isEpisode ? @"episode" : (isTV ? @"TV series" : @"feature")) forKey:@"type"];
+            NSString *date = TmdbString(droot, isEpisode ? @"air_date" : (isTV ? @"first_air_date" : @"release_date"));
+            if ([date length] >= 4) {
+                [*metaOut setObject:[date substringToIndex:4] forKey:@"year"];
+                if ([date length] >= 10) [*metaOut setObject:[date substringToIndex:10] forKey:@"released"];
+            }
+            id genres = [droot objectForKey:@"genres"];
+            if ([genres isKindOfClass:[NSArray class]]) {
+                NSMutableArray *names = [NSMutableArray array];
+                for (id g in (NSArray *)genres) {
+                    NSString *n = TmdbString(g, @"name");
+                    if ([n length] && ![names containsObject:n]) [names addObject:n];
+                }
+                if ([names count]) [*metaOut setObject:names forKey:@"genres"];
+            }
+            NSNumber *secs = nil;
+            if (isTV) {
+                id erts = [droot objectForKey:@"episode_run_time"];
+                id first = [erts isKindOfClass:[NSArray class]] && [erts count] ? [erts objectAtIndex:0] : nil;
+                if ([first isKindOfClass:[NSNumber class]] && [first intValue] > 0)
+                    secs = [NSNumber numberWithInt:[first intValue] * 60];
+            } else {
+                id rt = [droot objectForKey:@"runtime"];
+                if ([rt isKindOfClass:[NSNumber class]] && [rt intValue] > 0)
+                    secs = [NSNumber numberWithInt:[rt intValue] * 60];
+            }
+            if (secs) [*metaOut setObject:secs forKey:@"runtime"];
+            NSString *poster = TmdbFile(droot, @"poster_path");
+            if (poster) {
+                NSString *pu = TmdbFileURL(poster);
+                if (pu) {
+                    [*metaOut setObject:pu forKey:@"poster"];
+                    [*metaOut setObject:[NSNumber numberWithInt:336] forKey:@"width"];
+                    [*metaOut setObject:[NSNumber numberWithInt:500] forKey:@"height"];
+                }
+            }
+            NSString *overview = TmdbString(droot, @"overview");
+            if ([overview length]) [*metaOut setObject:overview forKey:@"overview"];
+            NSString *backdrop = TmdbFile(droot, @"backdrop_path");
+            if (!backdrop) backdrop = TmdbFile(droot, @"still_path");
+            if (backdrop) [*metaOut setObject:backdrop forKey:@"backdrop"];
+
             NSString *tagline = TmdbString(droot, @"tagline");
             if ([tagline length]) [*metaOut setObject:tagline forKey:@"tagline"];
             id recs = [[droot objectForKey:@"recommendations"] isKindOfClass:[NSDictionary class]]
@@ -3658,12 +4173,12 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
                     [e setObject:tid forKey:@"tconst"];
                     [e setObject:rt forKey:@"title"];
                     [e setObject:rkind forKey:@"kind"];
-                    NSString *date = TmdbString(r, @"release_date");
-                    if (![date length]) date = TmdbString(r, @"first_air_date");
-                    if ([date length] >= 4) [e setObject:[date substringToIndex:4] forKey:@"year"];
-                    NSString *poster = TmdbString(r, @"poster_path");
-                    if ([poster hasPrefix:@"/"]) poster = [poster substringFromIndex:1];
-                    if ([poster length]) [e setObject:poster forKey:@"poster"];
+                    NSString *rdate = TmdbString(r, @"release_date");
+                    if (![rdate length]) rdate = TmdbString(r, @"first_air_date");
+                    if ([rdate length] >= 4) [e setObject:[rdate substringToIndex:4] forKey:@"year"];
+                    NSString *rposter = TmdbString(r, @"poster_path");
+                    if ([rposter hasPrefix:@"/"]) rposter = [rposter substringFromIndex:1];
+                    if ([rposter length]) [e setObject:rposter forKey:@"poster"];
                     id va = [r objectForKey:@"vote_average"];
                     if ([va isKindOfClass:[NSNumber class]]) [e setObject:va forKey:@"rating"];
                     id vc = [r objectForKey:@"vote_count"];
@@ -3678,7 +4193,7 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
             ApplyRegionalMeta(*metaOut, droot, kind);
             // A series' seasons (specials and empty seasons left out) and its
             // episode count: the Episode Guide row and its season picker.
-            if ([kind isEqualToString:@"tv"]) {
+            if (isTV) {
                 NSMutableArray *nums = [NSMutableArray array];
                 id seasons = [droot objectForKey:@"seasons"];
                 for (id se in ([seasons isKindOfClass:[NSArray class]] ? seasons : nil)) {
@@ -3733,6 +4248,14 @@ static NSArray *FetchTmdbCastMeta(NSString *tconst, NSString **errOut,
                   forKey:@"image"];
         }
         [out addObject:e];
+    }
+    if (metaOut && *metaOut) {
+        NSMutableArray *starNames = [NSMutableArray array];
+        for (id p in out) {
+            NSString *n = [p isKindOfClass:[NSDictionary class]] ? [p objectForKey:@"name"] : nil;
+            if ([n length] && [starNames count] < 6) [starNames addObject:n];
+        }
+        if ([starNames count]) [*metaOut setObject:starNames forKey:@"stars"];
     }
     // Directors and writers with their TMDB ids, so each opens their own page
     // (v8). A writer credited twice (story and screenplay) is listed once.
@@ -3885,15 +4408,39 @@ static NSArray *HomeListForAnswer(NSInteger *ageOut, NSString **sourceOut) {
     return gHomeList;
 }
 
+// A hero entry the refresh path built carries `trailersChecked` (trailers were
+// asked for, even when the film has none). A hero cached before the top had
+// trailers lacks it: it still draws, but its play button has no URLs, so the
+// page refreshes once and reloads when the new hero is in.
+static BOOL HeroHasTrailersChecked(NSArray *hero) {
+    id first = ([hero isKindOfClass:[NSArray class]] && [hero count])
+               ? [hero objectAtIndex:0] : nil;
+    return [first isKindOfClass:[NSDictionary class]] &&
+           [first objectForKey:@"trailersChecked"] != nil;
+}
+
+// How many hero entries carry playable encodings, for the log: `hero_videos`
+// alone cannot tell a hero with a working play button from a poster band.
+static NSInteger HeroTrailerCount(NSArray *hero) {
+    NSInteger n = 0;
+    for (id v in ([hero isKindOfClass:[NSArray class]] ? hero : [NSArray array])) {
+        id e = [v isKindOfClass:[NSDictionary class]] ? [v objectForKey:@"encodings"] : nil;
+        if ([e isKindOfClass:[NSArray class]] && [e count]) n++;
+    }
+    return n;
+}
+
 // The hero videos for this answer. The cached ones come first; when the disk
 // list predates the hero (or there is none yet) but the upcoming films are
 // already in memory — the Coming Soon route asks for the same list at launch —
 // the videos are built from those without a second fetch. Never a network call:
-// the home page must not wait, and a cold start simply has an empty top.
+// the home page must not wait, and a cold start simply has an empty top. The
+// trailer encodings come from the title cache only; the refresh path fills
+// them in from IMDb's primaryVideos query.
 static NSArray *HomeHeroForAnswer(void) {
     HomeListForAnswer(NULL, NULL);
     if (![gHomeHero count] && [gUpcoming count]) {
-        NSArray *videos = HeroVideosFrom(gUpcoming);
+        NSArray *videos = HeroVideosFrom(gUpcoming, NO);
         if ([videos count]) {
             HomeCacheSet(gHomeList, videos, gHomeFetched,
                          (gHomeSource ? gHomeSource : @"live"));
@@ -4028,10 +4575,21 @@ static BOOL gHomeReloadWhenFresh = NO;
 
 static void ReloadHomeScreen(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if ([gFrontPage respondsToSelector:@selector(reloadPage)])
+        if ([gFrontPage respondsToSelector:@selector(reloadPage)]) {
             [gFrontPage performSelector:@selector(reloadPage)];
-        else if ([gFrontPage respondsToSelector:@selector(reloadPageNowIfVisisbleOrNextAppearance)])
+        } else if ([gFrontPage respondsToSelector:@selector(reloadPageNowIfVisisbleOrNextAppearance)]) {
+            // The iPhone's HomeController goes through -refreshContent, which
+            // does nothing until lastRefresh is old enough. A refresh that
+            // lands seconds after launch (the first launch after an update,
+            // when the hero cache has no trailers yet) would be dropped and
+            // the old home screen would stay up. Reset it so the reload runs.
+            @try {
+                [gFrontPage setValue:[NSNumber numberWithDouble:0] forKey:@"lastRefresh"];
+            } @catch (NSException *e) {
+                LogException(@"reload", e);
+            }
             [gFrontPage performSelector:@selector(reloadPageNowIfVisisbleOrNextAppearance)];
+        }
     });
 }
 
@@ -4052,6 +4610,55 @@ static NSData *InjectWideReleases(NSData *body, NSArray *live, NSInteger *countO
     return out;
 }
 
+// The same three encodings in the array shape IMZuluVideo expects: its
+// -encodings getter reads an array of IMZuluVideoEncoding, whose -format getter
+// reads `definition` and -url reads `play`; -type maps those definition names
+// ("SD" = 0, "480p" = 1, "720p" = 2) to the integer the player asks for. Those
+// are not the title resource's keys or format names, so each entry is rebuilt
+// with the hero's shape and the same URL. A hero video without `encodings`
+// still draws; its play button just has nothing to play.
+static NSArray *HeroEncodingsFromInfo(NSDictionary *info) {
+    if (![info isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *best = BestTrailerVideo(info);
+    if (!best) return nil;
+    id be = [best objectForKey:@"expires"];
+    long long bexp = [be respondsToSelector:@selector(longLongValue)] ? [be longLongValue] : 0;
+    if (bexp > 0 && (long long)time(NULL) > bexp - 60) return nil;   // expired; refresh should have run
+    NSDictionary *enc = TrailerEncodingsFromBest(best);
+    if (!enc) return nil;
+    NSArray *titleKeys = [NSArray arrayWithObjects:@"iPhone 3G", @"HD 480p", @"HD 720p", nil];
+    NSArray *heroKeys = [NSArray arrayWithObjects:@"SD", @"480p", @"720p", nil];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [titleKeys count]; i++) {
+        id e = [enc objectForKey:[titleKeys objectAtIndex:i]];
+        NSString *url = [e isKindOfClass:[NSDictionary class]] ? [e objectForKey:@"url"] : nil;
+        if (![url isKindOfClass:[NSString class]] || ![url length]) continue;
+        [out addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                        [heroKeys objectAtIndex:i], @"definition", url, @"play", nil]];
+    }
+    return [out count] ? out : nil;
+}
+
+// The hero's play button is the title page's TrailerSelector: -[IMHeroCarouselWidget
+// slateClicked:] hands its IMZuluVideo to it as the trailer to play, so the entry
+// needs IMDb's signed playback URLs in `encodings` or the button is dead weight.
+// A title already in the title cache with fresh primaryVideos costs nothing;
+// otherwise the refresh path asks IMDb's primaryVideos query (one request per
+// film). The answer path passes NO so the home page never waits on the network.
+static NSArray *HeroTrailerEncodings(NSString *tconst, BOOL allowNetwork) {
+    if (![tconst isKindOfClass:[NSString class]] || ![tconst hasPrefix:@"tt"]) return nil;
+    if ([tconst length] == 12) return nil;   // synthetic ids are not IMDb ids
+    NSDictionary *cached = CachedTitleInfo(tconst);
+    if (cached && [cached objectForKey:@"primaryVideos"] && !TrailerExpired(cached)) {
+        return HeroEncodingsFromInfo(cached);
+    }
+    if (!allowNetwork) return nil;
+    NSString *err = nil;
+    NSDictionary *vmeta = FetchImdbVideos(tconst, &err);
+    if (![vmeta count]) return nil;
+    return HeroEncodingsFromInfo(vmeta);
+}
+
 // The hero carousel at the top of the home screen is `trailers`, and the binary
 // settles its contract: -[IMHomepageResponse trailers] is
 //
@@ -4061,9 +4668,14 @@ static NSData *InjectWideReleases(NSData *body, NSArray *live, NSInteger *countO
 // durationSeconds, relatedTitles and encodings. Its -slates is derived from
 // -image (a one-element array), and -[IMHeroCarouselWidget posterClicked:] opens
 // relatedName first and relatedTitle otherwise — so the film is what a tap
-// reaches. No encodings are sent on purpose: trailer playback is dead on this
-// device (totaleclips answers 401), and the hero is a poster band here.
-static NSArray *HeroVideosFrom(NSArray *movies) {
+// reaches. The poster (the slate) is what the band draws; the play button is
+// videoSlateView's, and it calls -slateClicked:, which plays the video through
+// TrailerSelector — the same player the title page uses, so the signed URLs
+// come from the same primaryVideos answer. `trailersChecked` marks an entry
+// the refresh path built (trailers asked for, even when the film has none):
+// a hero cached before this build has no marker, and the home page refreshes
+// it once and reloads instead of drawing a dead play button for 12 hours.
+static NSArray *HeroVideosFrom(NSArray *movies, BOOL allowNetwork) {
     NSMutableArray *out = [NSMutableArray array];
     for (id m in movies) {
         if (![m isKindOfClass:[NSDictionary class]]) continue;
@@ -4092,6 +4704,9 @@ static NSArray *HeroVideosFrom(NSArray *movies) {
         [v setObject:@"Trailer" forKey:@"contentType"];
         [v setObject:[NSNumber numberWithInt:0] forKey:@"durationSeconds"];
         [v setObject:image forKey:@"image"];
+        NSArray *encodings = HeroTrailerEncodings(tconst, allowNetwork);
+        if ([encodings count]) [v setObject:encodings forKey:@"encodings"];
+        if (allowNetwork) [v setObject:[NSNumber numberWithBool:YES] forKey:@"trailersChecked"];
         [v setObject:[NSArray arrayWithObject:related] forKey:@"relatedTitles"];
         [out addObject:v];
     }
@@ -4111,24 +4726,6 @@ static NSData *InjectTrailers(NSData *body, NSArray *videos, NSInteger *countOut
     if (!out) return body;
     if (countOut) *countOut = [videos count];
     return out;
-}
-
-// Copies whatever OMDb could confirm over the suggestion answer.
-static void MergeInfo(NSMutableDictionary *into, NSDictionary *from) {
-    if (!into || !from) return;
-    for (NSString *k in [NSArray arrayWithObjects:@"title", @"year", @"type", @"certificate",
-                         @"plot", @"genres", @"directors", @"writers", @"stars", @"released",
-                         @"runtime", @"votes", @"rating", @"metascore", nil]) {
-        id v = [from objectForKey:k];
-        if (!v) continue;
-        // An empty string or array is a missing value, not a better one.
-        if ([v isKindOfClass:[NSString class]] && ![v length]) continue;
-        if ([v isKindOfClass:[NSArray class]] && ![v count]) continue;
-        [into setObject:v forKey:k];
-    }
-    if (![[into objectForKey:@"poster"] length] && [[from objectForKey:@"poster"] length]) {
-        [into setObject:[from objectForKey:@"poster"] forKey:@"poster"];
-    }
 }
 
 // Where the answer came from, for the log: "disk" on a cold start is the
@@ -4169,12 +4766,20 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
     if (hit) {
         SetTitleInfoSource(@"cache");
     } else {
-        NSData *body = FetchHTTPS(SuggestionURLForQuery(tconst), 8.0, statusOut, NULL, errOut);
-        if (!body) {
-            // One retry. The first request after launch is where the -1001 race
-            // lives, and a real tap must not pay for it with the fixture.
-            usleep(1000 * 1000);
+        // A synthetic tconst is not an IMDb id, so the suggestion endpoint
+        // cannot answer for it; TMDB does, by the id inside it.
+        BOOL synthetic = ([tconst length] == 12 &&
+                          ([tconst hasPrefix:@"tt99"] || [tconst hasPrefix:@"tt98"] ||
+                           [tconst hasPrefix:@"tt97"]));
+        NSData *body = nil;
+        if (!synthetic) {
             body = FetchHTTPS(SuggestionURLForQuery(tconst), 8.0, statusOut, NULL, errOut);
+            if (!body) {
+                // One retry. The first request after launch is where the -1001 race
+                // lives, and a real tap must not pay for it with the fixture.
+                usleep(1000 * 1000);
+                body = FetchHTTPS(SuggestionURLForQuery(tconst), 8.0, statusOut, NULL, errOut);
+            }
         }
         NSString *src = nil;
         NSMutableDictionary *info = [NSMutableDictionary dictionary];
@@ -4197,15 +4802,14 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
             }
         }
 
-        // OMDb answers by id alone, so this is also what rescues an id the
-        // suggestion endpoint has never heard of — a blank page becomes a page.
-        // The page's cast row needs a character and a headshot per person; OMDb
-        // has neither. Fetch once and keep it with the entry so the title page
-        // and the full cast list never disagree.
-        // The same /find answer carries the overview and the wide backdrop, so
-        // the synopsis and the page's banner cost nothing extra. `tmdbMeta`
-        // records that the attempt was made: an entry without it was written
-        // before these two fields existed and is treated as stale.
+        // TMDB is the source for the cast row and everything OMDb used to
+        // supply: the details answer (fetched once, for the cast and the
+        // title's own data) carries title, year, type, poster, genres,
+        // runtime, release date, regional certificate, plot and tagline. The
+        // cast row needs a character and a headshot per person; the suggestion
+        // API has neither. Kept with the entry so the title page and the full
+        // cast list never disagree. `tmdbMeta` records that the attempt was
+        // made: an entry below the current version is refetched once.
         if (![info objectForKey:@"tmdbCast"] ||
             [[info objectForKey:@"tmdbMeta"] intValue] < kTmdbMetaVersion) {
             NSString *tmdbErr = nil;
@@ -4213,25 +4817,41 @@ static NSDictionary *FetchTitleInfo(NSString *tconst, NSInteger *statusOut, NSSt
             NSArray *tmdbCast = FetchTmdbCastMeta(tconst, &tmdbErr, &tmdbMeta);
             if ([tmdbCast count]) [info setObject:tmdbCast forKey:@"tmdbCast"];
             if ([tmdbMeta count]) [info addEntriesFromDictionary:tmdbMeta];
+            // A details answer that never arrived leaves nothing to serve; not
+            // stamping it keeps the entry a seed, so the next tap retries.
+            BOOL useful = ([tmdbCast count] ||
+                           [[tmdbMeta objectForKey:@"title"] length] ||
+                           [[tmdbMeta objectForKey:@"overview"] length]);
+            if (useful) {
+                src = [src length] ? @"live+tmdb" : @"tmdb";
+                if (errOut) *errOut = nil;
+            }
             if (tmdbCast || tmdbMeta) [info setObject:[NSNumber numberWithInt:kTmdbMetaVersion] forKey:@"tmdbMeta"];
-        }
-
-        NSString *omdbErr = nil;
-        NSMutableDictionary *omdb = FetchOmdbInfo(tconst, &omdbErr);
-        if (omdb) {
-            MergeInfo(info, omdb);
-            src = [src length] ? @"live+omdb" : @"omdb";
-        } else {
-            // Keep the reason with the entry. A key the app cannot read, and an
-            // id OMDb has nothing for, look identical in the payload otherwise.
-            [info setObject:(omdbErr ? omdbErr : @"no omdb") forKey:@"omdbError"];
-            if (![src length] && errOut) {
-                NSString *have = (*errOut ? *errOut : @"no suggestion entry");
-                *errOut = [NSString stringWithFormat:@"%@ / %@", have, omdbErr ? omdbErr : @"no omdb"];
+            if (![tmdbCast count] && ![tmdbMeta count] && tmdbErr) {
+                [info setObject:tmdbErr forKey:@"tmdbError"];
+                if (![src length] && errOut) {
+                    NSString *have = (*errOut ? *errOut : @"no suggestion entry");
+                    *errOut = [NSString stringWithFormat:@"%@ / %@", have, tmdbErr];
+                }
             }
         }
 
-        // The region's certificate and date win over OMDb's US ones.
+        // The IMDb rating, votes and Metascore: what OMDb used to supply that
+        // TMDB has no equivalent of. No key is needed; a real tconst only.
+        if (!synthetic) {
+            NSString *imdbErr = nil;
+            NSDictionary *imdb = FetchImdbGraphql(tconst, &imdbErr);
+            if (imdb) {
+                for (NSString *k in [NSArray arrayWithObjects:@"rating", @"votes", @"metascore",
+                                     @"primaryVideos", @"trailerExpires", nil]) {
+                    if ([imdb objectForKey:k]) [info setObject:[imdb objectForKey:k] forKey:k];
+                }
+            } else if (imdbErr) {
+                [info setObject:imdbErr forKey:@"imdbError"];
+            }
+        }
+
+        // The region's certificate and date win over the title's first release.
         if ([[info objectForKey:@"regionReleased"] length]) [info setObject:[info objectForKey:@"regionReleased"] forKey:@"released"];
 
         // Stamped so the disk entry can expire: a wrong answer must not live
@@ -4728,9 +5348,17 @@ static NSData *UserEmptyBody(void) {
 // reads from "data". The app stores it and shows the user as signed in; any
 // password works. Watchlist, ratings and lists stay unsynced.
 static void SimklStart(BOOL fromSignIn);
+static void SimklRatingChanged(NSString *tconst, NSString *type, NSInteger rating);
+static void SimklWatchlistChanged(NSString *tconst, NSString *type, BOOL add);
+static void TraktStart(BOOL fromSignIn);
+static void TraktSync(void);
+static void TraktRatingChanged(NSString *tconst, NSString *type, NSInteger rating);
+static void TraktWatchlistChanged(NSString *tconst, NSString *type, BOOL add);
+static void TraktMarkWatched(NSString *tconst, NSString *type);
 
 static NSData *AuthBody(NSURLRequest *request) {
     SimklStart(YES);
+    TraktStart(YES);
     NSString *path = request.URL.path ? request.URL.path : @"";
     NSString *user = [[path lastPathComponent] stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
     user = [user stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -4798,7 +5426,9 @@ static NSArray *PageOf(NSArray *all, NSInteger start, NSInteger limit) {
 
 // app.imdb.com/title/usercomments?tconst=&start=&limit= (data.user_comments).
 static NSData *UserReviewsBody(NSURLRequest *request, NSString **errOut) {
-    NSString *tconst = RealTconstFor(QueryValue(request, @"tconst"));
+    NSString *asked = QueryValue(request, @"tconst");
+    NSString *real = RealTconstFor(asked);
+    NSString *tconst = [real length] ? real : asked;
     NSDictionary *info = tconst ? FetchTitleInfo(tconst, NULL, errOut) : nil;
     NSArray *all = [[info objectForKey:@"reviews"] isKindOfClass:[NSArray class]]
                    ? [info objectForKey:@"reviews"] : [NSArray array];
@@ -4816,7 +5446,9 @@ static NSData *UserReviewsBody(NSURLRequest *request, NSString **errOut) {
 // resource. Both read `resource`; the fields also sit at the top.
 static NSData *MetacriticBody(NSURLRequest *request, NSString **errOut) {
     NSArray *parts = [request.URL.path pathComponents];
-    NSString *tconst = RealTconstFor([parts count] > 2 ? [parts objectAtIndex:2] : nil);
+    NSString *asked = ([parts count] > 2) ? [parts objectAtIndex:2] : nil;
+    NSString *real = RealTconstFor(asked);
+    NSString *tconst = [real length] ? real : asked;
     NSDictionary *info = tconst ? FetchTitleInfo(tconst, NULL, errOut) : nil;
     NSDictionary *meta = info ? MetacriticFromInfo(info) : nil;
     if (!meta) return nil;
@@ -4881,10 +5513,12 @@ static NSData *RatingBody(NSURLRequest *request, NSString **errOut) {
         [e setObject:[RatingDateFormatter() stringFromDate:[NSDate date]] forKey:@"rating_date"];
         SetRatingEntry(tconst, e);
         SimklRatingChanged(tconst, [e objectForKey:@"type"], rating);
+        TraktRatingChanged(tconst, [e objectForKey:@"type"], rating);
     } else if ([method isEqualToString:@"DELETE"]) {
         NSDictionary *was = RatingEntry(tconst);
         SetRatingEntry(tconst, nil);
         SimklRatingChanged(tconst, [was objectForKey:@"type"], 0);
+        TraktRatingChanged(tconst, [was objectForKey:@"type"], 0);
     }
     NSDictionary *mine = RatingEntry(tconst);
     NSMutableDictionary *data = [NSMutableDictionary dictionary];
@@ -4977,6 +5611,9 @@ static NSData *WatchlistBody(NSURLRequest *request) {
 }
 
 static void SimklWatchlistChanged(NSString *tconst, NSString *type, BOOL add);
+static void TraktWatchlistChanged(NSString *tconst, NSString *type, BOOL add);
+static void TraktRatingChanged(NSString *tconst, NSString *type, NSInteger rating);
+static void TraktMarkWatched(NSString *tconst, NSString *type);
 
 // POST app.imdb.com/lists/<uconst>/list-watchlist (const=<tt>): the app reads
 // data.id as the item's id and later DELETEs <list>/<last path part of id>.
@@ -4998,6 +5635,7 @@ static NSData *WatchlistAddBody(NSURLRequest *request, NSString **errOut) {
     [e setObject:@"app" forKey:@"source"];
     SetWatchlistEntry(tconst, e);
     SimklWatchlistChanged(tconst, [e objectForKey:@"type"], YES);
+    TraktWatchlistChanged(tconst, [e objectForKey:@"type"], YES);
     NSString *u = WatchlistUconst(request);
     return AppEnvelopeTTL([NSDictionary dictionaryWithObject:
                            [NSString stringWithFormat:@"/lists/%@/list-watchlist/%@", u, tconst] forKey:@"id"], 0);
@@ -5011,6 +5649,7 @@ static NSData *WatchlistRemoveBody(NSURLRequest *request) {
     if (was) {
         SetWatchlistEntry(tconst, nil);
         SimklWatchlistChanged(tconst, [was objectForKey:@"type"], NO);
+        TraktWatchlistChanged(tconst, [was objectForKey:@"type"], NO);
     }
     return AppEnvelopeTTL([NSDictionary dictionaryWithObject:tconst forKey:@"id"], 0);
 }
@@ -5110,6 +5749,7 @@ static NSData *ListBody(NSURLRequest *request, NSString *listName, NSString *lab
 }
 
 static void SimklMarkWatched(NSString *tconst, NSString *type);
+static void TraktMarkWatched(NSString *tconst, NSString *type);
 
 // POST /lists/<uconst>/list-checkins (const=<tt>&description=&facebook_share=):
 // Check In > Just Check In. Shows in Your Check-Ins at once and marks the
@@ -5131,6 +5771,7 @@ static NSData *CheckinAddBody(NSURLRequest *request, NSString **errOut) {
     [e setObject:@"app" forKey:@"source"];
     AddCheckin(e);
     SimklMarkWatched(asked, [e objectForKey:@"type"]);
+    TraktMarkWatched(asked, [e objectForKey:@"type"]);
     NSString *u = WatchlistUconst(request);
     NSString *list = [NSString stringWithFormat:@"/lists/%@/list-checkins", u];
     return AppEnvelopeTTL([NSDictionary dictionaryWithObjectsAndKeys:list, @"list",
@@ -5234,7 +5875,8 @@ static NSMutableDictionary *gSeasonCache = nil;
 static NSData *TvEpisodesBody(NSURLRequest *request, NSString **errOut) {
     NSString *asked = QueryValue(request, @"tconst");
     NSString *real = RealTconstFor(asked);
-    NSDictionary *info = real ? FetchTitleInfo(real, NULL, errOut) : nil;
+    NSString *tconst = [real length] ? real : asked;
+    NSDictionary *info = tconst ? FetchTitleInfo(tconst, NULL, errOut) : nil;
     NSString *tvId = [info objectForKey:@"tmdbId"];
     NSArray *seasons = [info objectForKey:@"tvSeasons"];
     if (![tvId length] || ![seasons count]) {
@@ -5327,7 +5969,8 @@ static NSData *ImageListBody(NSURLRequest *request, NSString **errOut) {
     NSMutableArray *images = [NSMutableArray array];
     if ([constId hasPrefix:@"/title/"] && ident) {
         NSString *real = RealTconstFor(ident);
-        NSDictionary *info = real ? FetchTitleInfo(real, NULL, errOut) : nil;
+        NSString *key = [real length] ? real : ident;
+        NSDictionary *info = key ? FetchTitleInfo(key, NULL, errOut) : nil;
         if (info) {
             [images addObjectsFromArray:TitlePhotoImagesFromInfo(info)];
             NSDictionary *poster = PosterImageFromInfo(info);
@@ -5385,20 +6028,18 @@ static NSData *TitlePlotBody(NSURLRequest *request, NSString **errOut) {
     NSArray *parts = [request.URL.path componentsSeparatedByString:@"/"];
     NSString *tconst = ([parts count] > 2) ? [parts objectAtIndex:2] : nil;
     NSString *real = tconst ? RealTconstFor(tconst) : nil;
-    NSDictionary *info = real ? FetchTitleInfo(real, NULL, errOut) : nil;
+    NSString *key = [real length] ? real : tconst;
+    NSDictionary *info = [key length] ? FetchTitleInfo(key, NULL, errOut) : nil;
     if (!info) return nil;
-    NSString *outline = [info objectForKey:@"plot"];
-    NSString *overview = [info objectForKey:@"overview"];
-    if (![outline isKindOfClass:[NSString class]] || ![outline length]) outline = overview;
+    NSString *outline = [info objectForKey:@"overview"];
+    if (![outline isKindOfClass:[NSString class]] || ![outline length]) outline = [info objectForKey:@"plot"];
     NSMutableArray *summaries = [NSMutableArray array];
-    if ([overview isKindOfClass:[NSString class]] && [overview length]) {
-        [summaries addObject:[NSDictionary dictionaryWithObjectsAndKeys:overview, @"text", @"TMDB", @"author", nil]];
-    } else if ([outline length]) {
-        [summaries addObject:[NSDictionary dictionaryWithObjectsAndKeys:outline, @"text", @"OMDb", @"author", nil]];
+    if ([outline length]) {
+        [summaries addObject:[NSDictionary dictionaryWithObjectsAndKeys:outline, @"text", @"TMDB", @"author", nil]];
     }
     NSMutableDictionary *res = [NSMutableDictionary dictionary];
     if ([outline length]) {
-        [res setObject:[NSDictionary dictionaryWithObjectsAndKeys:outline, @"text", @"OMDb", @"author", nil]
+        [res setObject:[NSDictionary dictionaryWithObjectsAndKeys:outline, @"text", @"TMDB", @"author", nil]
                 forKey:@"outline"];
     }
     [res setObject:summaries forKey:@"summaries"];
@@ -5635,8 +6276,25 @@ static NSData *ChartBodyUncached(NSString *path, NSURLRequest *request, NSString
         for (id r in raw) {
             NSDictionary *t = AppTitleFromTmdb(r, @"movie");
             if (!t) continue;
-            [list addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                             t, @"title", [NSNumber numberWithUnsignedInteger:[list count] + 1], @"rank", nil]];
+            NSMutableDictionary *e = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                      t, @"title", [NSNumber numberWithUnsignedInteger:[list count] + 1], @"rank", nil];
+            // TMDB has no weekend grosses; its lifetime worldwide revenue is
+            // the only dollar figure it publishes. The app's row formats both
+            // `gross` and `weekend` (a missing one is a nil argument inside
+            // the phone cell), so the same lifetime figure goes in both and
+            // the list's label says which figure it is.
+            id mid = [r isKindOfClass:[NSDictionary class]] ? [r objectForKey:@"id"] : nil;
+            if ([mid respondsToSelector:@selector(stringValue)]) {
+                id det = TmdbGetJSON([NSString stringWithFormat:@"movie/%@", [mid stringValue]]);
+                id rev = [det isKindOfClass:[NSDictionary class]] ? [det objectForKey:@"revenue"] : nil;
+                if ([rev isKindOfClass:[NSNumber class]] && [rev longLongValue] > 0) {
+                    NSDictionary *amount = [NSDictionary dictionaryWithObjectsAndKeys:
+                                            @"USD", @"currency", rev, @"amount", nil];
+                    [e setObject:amount forKey:@"gross"];
+                    [e setObject:amount forKey:@"weekend"];
+                }
+            }
+            [list addObject:e];
         }
         if (![list count]) return nil;
         NSDateFormatter *f = [[[NSDateFormatter alloc] init] autorelease];
@@ -5644,7 +6302,7 @@ static NSData *ChartBodyUncached(NSString *path, NSURLRequest *request, NSString
         return ChartEnvelope([NSDictionary dictionaryWithObjectsAndKeys:
                               [f stringFromDate:[NSDate date]], @"date",
                               [NSDictionary dictionaryWithObjectsAndKeys:
-                               @"Now in US theaters (TMDB)", @"label", list, @"list", nil], @"list", nil],
+                               @"Now in theaters, lifetime gross (TMDB)", @"label", list, @"list", nil], @"list", nil],
                              [list count]);
     }
     if (errOut) *errOut = [NSString stringWithFormat:@"chart %@ not built", path];
@@ -6959,6 +7617,889 @@ static void SimklStart(BOOL fromSignIn) {
     });
 }
 
+#pragma mark - Trakt (two-way ratings, watchlist and history)
+
+// Settings > Sync: SyncService "trakt" plus the Client ID of an API app from
+// trakt.tv (app.trakt.tv/settings/apps/api/new). Trakt's device flow needs no
+// secret, so only the Client ID is required; the optional Client Secret and
+// Redirect URI fields are there for an app that has them. Sign-in shows a code
+// in an alert and the user enters it at the verification URL on any device.
+// The access token lasts 7 days; the refresh token is single-use and is
+// replaced by every refresh (Trakt sends a new one with the new access token).
+// Ratings and the watchlist sync both ways each time IMDb opens; check-ins show
+// the latest watched film or series (with its episode), like Simkl's.
+//
+// Everything here runs on TraktQueue, so the state needs no lock. The state
+// file is in the app's Documents: { access, refresh, expiresAt, seeded,
+// wlSeeded, push, wlPush, hPush, ratedAt, wlKey, hKey }.
+static NSString * const kTraktAPI = @"https://api.trakt.tv";
+static NSString * const kTraktAuth = @"https://auth.trakt.tv";
+static NSString * const kTraktDefaultRedirect = @"urn:ietf:wg:oauth:2.0:oob";
+
+static dispatch_queue_t TraktQueue(void) {
+    static dispatch_queue_t q = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("com.imdbrevival.trakt", NULL);
+        dispatch_set_target_queue(q, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0));
+    });
+    return q;
+}
+
+static BOOL TraktOn(void) {
+    return [[APIKey(@"SyncService") lowercaseString] isEqualToString:@"trakt"];
+}
+
+static NSString *TraktClientID(void) {
+    return APIKey(@"TraktClientID");
+}
+
+static NSString *TraktClientSecret(void) {
+    return APIKey(@"TraktClientSecret");
+}
+
+static NSString *TraktRedirectURI(void) {
+    NSString *v = APIKey(@"TraktRedirectURI");
+    return [v length] ? v : kTraktDefaultRedirect;
+}
+
+static NSString *TraktStatePath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/imdb-revival-trakt.plist"];
+}
+
+static NSMutableDictionary *TraktState(void) {
+    static NSMutableDictionary *st = nil;
+    if (!st) {
+        NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:TraktStatePath()];
+        st = [[NSMutableDictionary alloc] initWithDictionary:(disk ? disk : [NSDictionary dictionary])];
+    }
+    return st;
+}
+
+static void TraktSaveState(void) {
+    [TraktState() writeToFile:TraktStatePath() atomically:YES];
+}
+
+static NSData *TraktJSON(id obj) {
+    return obj ? [NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL] : nil;
+}
+
+// One call. API paths go to api.trakt.tv with the app's headers and the user's
+// bearer token; OAuth paths go to auth.trakt.tv. The parsed JSON, or nil;
+// *statusOut is 0 when there was no answer at all.
+static id TraktSend(NSString *method, NSString *path, BOOL api, id json, NSString *bearer,
+                    NSInteger *statusOut) {
+    NSString *base = api ? kTraktAPI : kTraktAuth;
+    NSString *url = [base stringByAppendingString:path];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    [req setTimeoutInterval:20.0];
+    [req setHTTPMethod:method];
+    [req setValue:@"imdbrevival/1.9.0" forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    [req setValue:@"2" forHTTPHeaderField:@"trakt-api-version"];
+    NSString *cid = TraktClientID();
+    if ([cid length]) [req setValue:cid forHTTPHeaderField:@"trakt-api-key"];
+    if ([bearer length]) [req setValue:[@"Bearer " stringByAppendingString:bearer] forHTTPHeaderField:@"Authorization"];
+    NSData *body = TraktJSON(json);
+    if (body) {
+        [req setHTTPBody:body];
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    }
+    NSInteger status = 0;
+    NSString *err = nil;
+    NSData *d = SendHTTPS(req, &status, NULL, &err);
+    if (statusOut) *statusOut = status;
+    id root = [d length] ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
+    if (status < 200 || status >= 300) {
+        NSString *what = nil;
+        if ([root isKindOfClass:[NSDictionary class]]) {
+            what = [root objectForKey:@"error_description"];
+            if (![what isKindOfClass:[NSString class]] || ![what length]) what = [root objectForKey:@"error"];
+        }
+        ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"trakt", @"event", ProbeISO8601(), @"ts",
+                   [[path componentsSeparatedByString:@"?"] objectAtIndex:0], @"path",
+                   [NSNumber numberWithInteger:status], @"status",
+                   ([what isKindOfClass:[NSString class]] ? what : (err ? err : @"")), @"error", nil]);
+    }
+    return root;
+}
+
+static BOOL TraktStoreToken(id r) {
+    if (![r isKindOfClass:[NSDictionary class]] || ![[r objectForKey:@"access_token"] length]) return NO;
+    NSMutableDictionary *st = TraktState();
+    [st setObject:[r objectForKey:@"access_token"] forKey:@"access"];
+    // Refresh tokens are single-use: every refresh replaces this one.
+    if ([[r objectForKey:@"refresh_token"] length]) [st setObject:[r objectForKey:@"refresh_token"] forKey:@"refresh"];
+    double life = [[r objectForKey:@"expires_in"] doubleValue];
+    [st setObject:[NSNumber numberWithDouble:[[NSDate date] timeIntervalSince1970] + (life > 0 ? life : 7 * 86400)]
+           forKey:@"expiresAt"];
+    TraktSaveState();
+    return YES;
+}
+
+// A refused refresh token means the grant is gone (revoked, or a legacy token
+// from before Trakt's auth migration): forget it, so the next launch asks for
+// a new code.
+static BOOL TraktRefresh(void) {
+    NSString *refresh = [TraktState() objectForKey:@"refresh"];
+    NSString *cid = TraktClientID();
+    if (![refresh length] || ![cid length]) return NO;
+    NSMutableDictionary *b = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                              refresh, @"refresh_token", cid, @"client_id",
+                              TraktRedirectURI(), @"redirect_uri", @"refresh_token", @"grant_type", nil];
+    NSString *secret = TraktClientSecret();
+    if ([secret length]) [b setObject:secret forKey:@"client_secret"];
+    NSInteger status = 0;
+    id r = TraktSend(@"POST", @"/oauth/token", NO, b, nil, &status);
+    if (status == 200 && TraktStoreToken(r)) return YES;
+    if (status == 400 || status == 401) {
+        [TraktState() removeObjectForKey:@"access"];
+        [TraktState() removeObjectForKey:@"refresh"];
+        TraktSaveState();
+    }
+    return NO;
+}
+
+static NSString *TraktAccessToken(void) {
+    NSMutableDictionary *st = TraktState();
+    if (![[st objectForKey:@"access"] length]) return nil;
+    if ([[NSDate date] timeIntervalSince1970] > [[st objectForKey:@"expiresAt"] doubleValue] - 24 * 3600) TraktRefresh();
+    return [TraktState() objectForKey:@"access"];
+}
+
+// An authenticated API call. A 401 refreshes the token once and retries.
+static id TraktAPI(NSString *method, NSString *path, id json, NSInteger *statusOut) {
+    NSString *token = TraktAccessToken();
+    if (!token) {
+        if (statusOut) *statusOut = 0;
+        return nil;
+    }
+    NSInteger status = 0;
+    id r = TraktSend(method, path, YES, json, token, &status);
+    if (status == 401 && TraktRefresh()) {
+        r = TraktSend(method, path, YES, json, TraktAccessToken(), &status);
+    }
+    if (statusOut) *statusOut = status;
+    return r;
+}
+
+// All pages of a list, oldest page first. nil when any page fails, so a pull
+// never deletes imported titles because a later page could not be read.
+static NSArray *TraktPages(NSString *base, NSInteger limit, NSUInteger maxItems) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (int page = 1; page <= 20 && [out count] < maxItems; page++) {
+        NSString *sep = ([base rangeOfString:@"?"].location == NSNotFound) ? @"?" : @"&";
+        NSString *path = [NSString stringWithFormat:@"%@%@page=%d&limit=%ld", base, sep, page, (long)limit];
+        NSInteger status = 0;
+        id r = TraktAPI(@"GET", path, nil, &status);
+        if (status != 200 || ![r isKindOfClass:[NSArray class]]) return nil;
+        if (![r count]) break;
+        [out addObjectsFromArray:r];
+        if ((NSInteger)[r count] < limit) break;
+    }
+    if ([out count] > maxItems) [out removeObjectsInRange:NSMakeRange(maxItems, [out count] - maxItems)];
+    return out;
+}
+
+#pragma mark Trakt sign-in
+
+static volatile BOOL gTraktCancel = NO;
+static BOOL gTraktSigningIn = NO;
+static UIAlertView *gTraktAlert = nil;
+
+@interface IMDBTraktAlert : NSObject <UIAlertViewDelegate>
+@end
+
+@implementation IMDBTraktAlert
+- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)index {
+    if (alertView == gTraktAlert) gTraktCancel = YES;
+}
+@end
+
+static void TraktAlert(NSString *title, NSString *message, BOOL waiting) {
+    NSString *t = [[title copy] autorelease], *m = [[message copy] autorelease];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static IMDBTraktAlert *delegate = nil;
+        if (!delegate) delegate = [[IMDBTraktAlert alloc] init];
+        if (gTraktAlert) {
+            UIAlertView *old = gTraktAlert;
+            gTraktAlert = nil;
+            [old dismissWithClickedButtonIndex:[old cancelButtonIndex] animated:NO];
+            [old release];
+        }
+        if (!t) return;
+        UIAlertView *a = [[UIAlertView alloc] initWithTitle:t message:m
+                                                   delegate:(waiting ? delegate : nil)
+                                          cancelButtonTitle:(waiting ? @"Cancel" : @"OK")
+                                          otherButtonTitles:nil];
+        if (waiting) gTraktAlert = [a retain];
+        [a show];
+        [a release];
+    });
+}
+
+// The device flow, start to finish, on TraktQueue: ask for a code, show it,
+// poll at Trakt's interval until it is entered, Cancel is tapped, or the code
+// expires. 400 means the user has not approved yet; 429 asks for a slower
+// poll; 404/409/410/418 stop the flow.
+static void TraktSignIn(void) {
+    if (gTraktSigningIn || !TraktOn()) return;
+    NSString *cid = TraktClientID();
+    if (![cid length]) {
+        TraktAlert(@"Trakt isn't set up", @"Add the Client ID of your Trakt API app in Settings > IMDb Revival > Trakt (create one at app.trakt.tv/settings/apps/api/new).", NO);
+        return;
+    }
+    gTraktSigningIn = YES;
+    gTraktCancel = NO;
+    NSInteger status = 0;
+    id r = TraktSend(@"POST", @"/oauth/device/code", NO,
+                     [NSDictionary dictionaryWithObject:cid forKey:@"client_id"], nil, &status);
+    if (![r isKindOfClass:[NSDictionary class]] || ![[r objectForKey:@"device_code"] length]) {
+        NSString *why = status == 0 ? @"Trakt could not be reached. Relaunch IMDb to try again."
+                      : (status == 401 || status == 403 ? @"Trakt did not accept the Client ID. Check it in Settings > IMDb Revival."
+                                       : [NSString stringWithFormat:@"Trakt answered %ld. Relaunch IMDb to try again.", (long)status]);
+        TraktAlert(@"Trakt sign-in failed", why, NO);
+        gTraktSigningIn = NO;
+        return;
+    }
+    NSString *device = [r objectForKey:@"device_code"];
+    NSString *code = [r objectForKey:@"user_code"];
+    NSString *verify = [r objectForKey:@"verification_url"];
+    if (![verify isKindOfClass:[NSString class]] || ![verify length]) verify = @"https://auth.trakt.tv/activate";
+    NSTimeInterval interval = MAX(5.0, [[r objectForKey:@"interval"] doubleValue]);
+    NSTimeInterval deadline = [[NSDate date] timeIntervalSince1970] +
+                              MAX(60.0, [[r objectForKey:@"expires_in"] doubleValue]);
+    TraktAlert(@"Connect Trakt",
+               [NSString stringWithFormat:@"On your phone or computer, go to %@ and enter this code:\n\n%@\n\nThis window closes by itself once you approve.", verify, code],
+               YES);
+    BOOL done = NO;
+    while (!gTraktCancel && [[NSDate date] timeIntervalSince1970] < deadline) {
+        for (int i = 0; i < (int)interval && !gTraktCancel; i++) sleep(1);
+        if (gTraktCancel) break;
+        NSMutableDictionary *b = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                  device, @"code", cid, @"client_id", nil];
+        NSString *secret = TraktClientSecret();
+        if ([secret length]) [b setObject:secret forKey:@"client_secret"];
+        r = TraktSend(@"POST", @"/oauth/device/token", NO, b, nil, &status);
+        if (status == 200 && TraktStoreToken(r)) { done = YES; break; }
+        if (status == 429) { interval += 1; continue; }
+        if (status == 400 || status == 0) continue;   // waiting for the user
+        break;   // 404 invalid, 409 already used, 410 expired, 418 denied
+    }
+    gTraktSigningIn = NO;
+    if (done) {
+        TraktAlert(@"Connected to Trakt", @"Your ratings and watchlist sync both ways each time IMDb opens.", NO);
+        TraktSync();
+    } else if (gTraktCancel) {
+        TraktAlert(nil, nil, NO);
+    } else {
+        TraktAlert(@"Trakt sign-in stopped", @"The code expired or was refused. Relaunch IMDb to get a new one.", NO);
+    }
+}
+
+#pragma mark Trakt ratings
+
+// Sends what waits in `push`: new ratings, then removals. Each succeeds or
+// stays queued for the next launch.
+static void TraktPush(void) {
+    NSMutableDictionary *st = TraktState();
+    NSMutableDictionary *push = [NSMutableDictionary dictionaryWithDictionary:
+                                 ([st objectForKey:@"push"] ? [st objectForKey:@"push"] : [NSDictionary dictionary])];
+    if (![push count]) return;
+    NSMutableDictionary *add = [NSMutableDictionary dictionary], *remove = [NSMutableDictionary dictionary];
+    NSMutableArray *addKeys = [NSMutableArray array], *removeKeys = [NSMutableArray array];
+    for (NSString *tconst in [push allKeys]) {
+        NSDictionary *p = [push objectForKey:tconst];
+        NSDictionary *ids = SimklIds(tconst);
+        NSString *bucket = [p objectForKey:@"bucket"];
+        if (!ids || ![bucket length]) { [push removeObjectForKey:tconst]; continue; }
+        NSInteger rating = [[p objectForKey:@"rating"] integerValue];
+        NSMutableDictionary *into = rating > 0 ? add : remove;
+        NSMutableArray *list = [into objectForKey:bucket];
+        if (!list) { list = [NSMutableArray array]; [into setObject:list forKey:bucket]; }
+        NSMutableDictionary *item = [NSMutableDictionary dictionaryWithObject:ids forKey:@"ids"];
+        if (rating > 0) [item setObject:[NSNumber numberWithInteger:rating] forKey:@"rating"];
+        [list addObject:item];
+        [(rating > 0 ? addKeys : removeKeys) addObject:tconst];
+    }
+    NSInteger status = 0;
+    if ([add count]) {
+        TraktAPI(@"POST", @"/sync/ratings", add, &status);
+        if (status >= 200 && status < 300) [push removeObjectsForKeys:addKeys];
+    }
+    if ([remove count]) {
+        TraktAPI(@"POST", @"/sync/ratings/remove", remove, &status);
+        if (status >= 200 && status < 300) [push removeObjectsForKeys:removeKeys];
+    }
+    [st setObject:push forKey:@"push"];
+    TraktSaveState();
+}
+
+// First sync after connecting: ratings made in the app before then go up
+// once. Imports (Letterboxd, Trakt, Simkl) are never sent.
+static void TraktQueueLocalRatings(void) {
+    NSMutableDictionary *st = TraktState();
+    if ([[st objectForKey:@"seeded"] boolValue]) return;
+    NSMutableDictionary *push = [NSMutableDictionary dictionaryWithDictionary:
+                                 ([st objectForKey:@"push"] ? [st objectForKey:@"push"] : [NSDictionary dictionary])];
+    for (NSDictionary *e in AllRatingEntries()) {
+        NSString *tconst = [e objectForKey:@"tconst"];
+        if ([e objectForKey:@"source"] || ![tconst length] || [push objectForKey:tconst]) continue;
+        NSString *bucket = SimklBucket(tconst, [e objectForKey:@"type"]);
+        if (!bucket || !SimklIds(tconst)) continue;
+        [push setObject:[NSDictionary dictionaryWithObjectsAndKeys:bucket, @"bucket",
+                         [e objectForKey:@"user_rating"], @"rating", nil] forKey:tconst];
+    }
+    [st setObject:push forKey:@"push"];
+    [st setObject:[NSNumber numberWithBool:YES] forKey:@"seeded"];
+    TraktSaveState();
+}
+
+static NSMutableDictionary *TraktMediaEntry(id m, BOOL movie, NSString *tconst) {
+    NSMutableDictionary *e = [NSMutableDictionary dictionaryWithObject:tconst forKey:@"tconst"];
+    if (![m isKindOfClass:[NSDictionary class]]) m = nil;
+    NSString *title = SimklString([m objectForKey:@"title"]);
+    if ([title length]) [e setObject:title forKey:@"title"];
+    NSString *year = SimklString([m objectForKey:@"year"]);
+    if ([year length]) [e setObject:year forKey:@"year"];
+    [e setObject:(movie ? @"feature" : @"tv_series") forKey:@"type"];
+    return e;
+}
+
+// Pulls every Trakt rating when last_activities says a rating changed, and
+// mirrors it into the store. A newer rating made in the app wins. A title
+// rated on Trakt and new to the store is built from the title, year and ids
+// Trakt sends with every rated item, so a whole library arrives in one launch.
+// Ratings removed on Trakt leave the store.
+static void TraktRatingsPull(NSDictionary *act) {
+    NSMutableArray *stamps = [NSMutableArray array];
+    for (NSString *k in [NSArray arrayWithObjects:@"movies", @"shows", nil]) {
+        id b = [act objectForKey:k];
+        id v = [b isKindOfClass:[NSDictionary class]] ? [b objectForKey:@"rated_at"] : nil;
+        [stamps addObject:([v isKindOfClass:[NSString class]] ? v : @"-")];
+    }
+    NSString *ratedAt = [stamps componentsJoinedByString:@"|"];
+    NSMutableDictionary *st = TraktState();
+    if ([ratedAt isEqualToString:[st objectForKey:@"ratedAt"]]) return;
+
+    NSArray *movieRatings = TraktPages(@"/sync/ratings/movies?extended=full", 250, 2500);
+    if (!movieRatings) return;
+    NSArray *showRatings = TraktPages(@"/sync/ratings/shows?extended=full", 250, 2500);
+    if (!showRatings) return;
+
+    NSMutableArray *rated = [NSMutableArray array];
+    NSArray *buckets = [NSArray arrayWithObjects:
+                        [NSArray arrayWithObjects:movieRatings, @"movies", nil],
+                        [NSArray arrayWithObjects:showRatings, @"shows", nil], nil];
+    for (NSArray *pair in buckets) {
+        NSString *bucket = [pair objectAtIndex:1];
+        for (id item in [pair objectAtIndex:0]) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            NSInteger rating = [[item objectForKey:@"rating"] integerValue];
+            if (rating < 1 || rating > 10) continue;
+            NSString *when = [[item objectForKey:@"rated_at"] isKindOfClass:[NSString class]]
+                             ? [item objectForKey:@"rated_at"] : @"";
+            [rated addObject:[NSDictionary dictionaryWithObjectsAndKeys:item, @"item", bucket, @"bucket", when, @"when", nil]];
+        }
+    }
+    [rated sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
+        return [[y objectForKey:@"when"] compare:[x objectForKey:@"when"]];
+    }];
+
+    NSMutableSet *seen = [NSMutableSet set];
+    NSDictionary *pending = [st objectForKey:@"push"];
+    NSMutableArray *fresh = [NSMutableArray array];
+    NSMutableSet *changed = [NSMutableSet set];
+    NSUInteger imported = 0;
+    for (NSDictionary *r in rated) {
+        NSDictionary *item = [r objectForKey:@"item"];
+        NSString *bucket = [r objectForKey:@"bucket"];
+        BOOL movie = [bucket isEqualToString:@"movies"];
+        NSInteger rating = [[item objectForKey:@"rating"] integerValue];
+        id m = [item objectForKey:(movie ? @"movie" : @"show")];
+        id ids = [m isKindOfClass:[NSDictionary class]] ? [m objectForKey:@"ids"] : nil;
+        if (![ids isKindOfClass:[NSDictionary class]]) continue;
+        NSString *imdb = SimklString([ids objectForKey:@"imdb"]);
+        NSString *tmdb = SimklString([ids objectForKey:@"tmdb"]);
+        NSString *tconst = [imdb hasPrefix:@"tt"] ? imdb
+                         : (tmdb ? SyntheticTconst(movie ? @"movie" : @"tv", tmdb) : nil);
+        if (![tconst length]) continue;
+        [seen addObject:tconst];
+        if ([pending objectForKey:tconst]) continue;   // an unsent change made here is newer
+        NSString *date = SimklLocalDate([item objectForKey:@"rated_at"]);
+        NSDictionary *have = RatingEntry(tconst);
+        if (!have) {
+            NSMutableDictionary *f = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                      tconst, @"tconst", m, @"media", [NSNumber numberWithBool:movie], @"movie",
+                                      [NSNumber numberWithInteger:rating], @"rating", nil];
+            if (date) [f setObject:date forKey:@"date"];
+            [fresh addObject:f];
+            continue;
+        }
+        if ([[have objectForKey:@"user_rating"] integerValue] == rating) continue;
+        if (![[have objectForKey:@"source"] isEqualToString:@"trakt"] &&
+            [[have objectForKey:@"rating_date"] compare:(date ? date : @"")] == NSOrderedDescending) continue;
+        NSMutableDictionary *e = [NSMutableDictionary dictionaryWithDictionary:have];
+        [e setObject:[NSNumber numberWithInteger:rating] forKey:@"user_rating"];
+        if (date) [e setObject:date forKey:@"rating_date"];
+        [e setObject:@"trakt" forKey:@"source"];
+        SetRatingEntry(tconst, e);
+        [changed addObject:tconst];
+        imported++;
+    }
+    NSUInteger dropped = 0;
+    for (NSDictionary *e in AllRatingEntries()) {
+        if ([[e objectForKey:@"source"] isEqualToString:@"trakt"] && ![seen containsObject:[e objectForKey:@"tconst"]]) {
+            SetRatingEntry([e objectForKey:@"tconst"], nil);
+            [changed addObject:[e objectForKey:@"tconst"]];
+            dropped++;
+        }
+    }
+    for (NSDictionary *f in fresh) {
+        NSString *tconst = [f objectForKey:@"tconst"];
+        NSMutableDictionary *e = TraktMediaEntry([f objectForKey:@"media"], [[f objectForKey:@"movie"] boolValue], tconst);
+        [e setObject:tconst forKey:@"tconst"];
+        [e setObject:[f objectForKey:@"rating"] forKey:@"user_rating"];
+        if ([f objectForKey:@"date"]) [e setObject:[f objectForKey:@"date"] forKey:@"rating_date"];
+        [e setObject:@"trakt" forKey:@"source"];
+        if (!RatingEntry(tconst)) SetRatingEntry(tconst, e);
+        imported++;
+    }
+    if ([changed count]) ForgetCachedPages(changed);
+    [st setObject:ratedAt forKey:@"ratedAt"];
+    TraktSaveState();
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"trakt-pull", @"event", ProbeISO8601(), @"ts",
+               [NSNumber numberWithUnsignedInteger:[seen count]], @"rated",
+               [NSNumber numberWithUnsignedInteger:imported], @"imported",
+               [NSNumber numberWithUnsignedInteger:dropped], @"dropped", nil]);
+}
+
+#pragma mark Trakt watchlist
+
+// The watchlist as Trakt lists it: tconst -> { media, movie, added }. nil when
+// Trakt could not be read, so a pull never deletes the local list on failure.
+static NSDictionary *TraktWatchlist(void) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSArray *buckets = [NSArray arrayWithObjects:
+                        [NSArray arrayWithObjects:@"/sync/watchlist/movies/rank/asc?extended=full", @"movies", nil],
+                        [NSArray arrayWithObjects:@"/sync/watchlist/shows/rank/asc?extended=full", @"shows", nil], nil];
+    for (NSArray *pair in buckets) {
+        NSString *bucket = [pair objectAtIndex:1];
+        BOOL movie = [bucket isEqualToString:@"movies"];
+        NSArray *items = TraktPages([pair objectAtIndex:0], 250, 2500);
+        if (!items) return nil;
+        for (id item in items) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            id m = [item objectForKey:(movie ? @"movie" : @"show")];
+            id ids = [m isKindOfClass:[NSDictionary class]] ? [m objectForKey:@"ids"] : nil;
+            if (![ids isKindOfClass:[NSDictionary class]]) continue;
+            NSString *imdb = SimklString([ids objectForKey:@"imdb"]);
+            NSString *tmdb = SimklString([ids objectForKey:@"tmdb"]);
+            NSString *tconst = [imdb hasPrefix:@"tt"] ? imdb
+                             : (tmdb ? SyntheticTconst(movie ? @"movie" : @"tv", tmdb) : nil);
+            if (![tconst length]) continue;
+            NSMutableDictionary *e = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                      m, @"media", [NSNumber numberWithBool:movie], @"movie", nil];
+            if ([[item objectForKey:@"listed_at"] isKindOfClass:[NSString class]])
+                [e setObject:[item objectForKey:@"listed_at"] forKey:@"added"];
+            [out setObject:e forKey:tconst];
+        }
+    }
+    return out;
+}
+
+static void TraktWatchlistPush(void) {
+    NSMutableDictionary *st = TraktState();
+    NSMutableDictionary *push = [NSMutableDictionary dictionaryWithDictionary:
+                                 ([st objectForKey:@"wlPush"] ? [st objectForKey:@"wlPush"] : [NSDictionary dictionary])];
+    if (![push count]) return;
+    NSMutableDictionary *add = [NSMutableDictionary dictionary], *remove = [NSMutableDictionary dictionary];
+    NSMutableArray *addKeys = [NSMutableArray array], *removeKeys = [NSMutableArray array];
+    for (NSString *tconst in [push allKeys]) {
+        NSDictionary *p = [push objectForKey:tconst];
+        NSDictionary *ids = SimklIds(tconst);
+        NSString *bucket = [p objectForKey:@"bucket"];
+        if (!ids || ![bucket length]) { [push removeObjectForKey:tconst]; continue; }
+        BOOL isAdd = [[p objectForKey:@"add"] boolValue];
+        NSMutableDictionary *into = isAdd ? add : remove;
+        NSMutableArray *list = [into objectForKey:bucket];
+        if (!list) { list = [NSMutableArray array]; [into setObject:list forKey:bucket]; }
+        [list addObject:[NSDictionary dictionaryWithObject:ids forKey:@"ids"]];
+        [(isAdd ? addKeys : removeKeys) addObject:tconst];
+    }
+    NSInteger status = 0;
+    if ([add count]) {
+        TraktAPI(@"POST", @"/sync/watchlist", add, &status);
+        if (status >= 200 && status < 300) {
+            [push removeObjectsForKeys:addKeys];
+            for (NSString *t in addKeys) {
+                NSDictionary *e = WatchlistEntry(t);
+                if (!e || [[e objectForKey:@"source"] isEqualToString:@"trakt"]) continue;
+                NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:e];
+                [m setObject:@"trakt" forKey:@"source"];
+                SetWatchlistEntry(t, m);
+            }
+        }
+    }
+    if ([remove count]) {
+        TraktAPI(@"POST", @"/sync/watchlist/remove", remove, &status);
+        if (status >= 200 && status < 300) [push removeObjectsForKeys:removeKeys];
+    }
+    [st setObject:push forKey:@"wlPush"];
+    TraktSaveState();
+}
+
+static void TraktWatchlistPull(NSDictionary *act) {
+    NSMutableDictionary *st = TraktState();
+    if (![[st objectForKey:@"wlSeeded"] boolValue]) {
+        NSMutableDictionary *push = [NSMutableDictionary dictionaryWithDictionary:
+                                     ([st objectForKey:@"wlPush"] ? [st objectForKey:@"wlPush"] : [NSDictionary dictionary])];
+        for (NSDictionary *e in AllWatchlistEntries()) {
+            NSString *t = [e objectForKey:@"tconst"];
+            NSString *bucket = SimklBucket(t, [e objectForKey:@"type"]);
+            if (![[e objectForKey:@"source"] isEqualToString:@"app"] || !bucket || !SimklIds(t) || [push objectForKey:t]) continue;
+            [push setObject:[NSDictionary dictionaryWithObjectsAndKeys:bucket, @"bucket",
+                             [NSNumber numberWithBool:YES], @"add", nil] forKey:t];
+        }
+        [st setObject:push forKey:@"wlPush"];
+        [st setObject:[NSNumber numberWithBool:YES] forKey:@"wlSeeded"];
+        TraktSaveState();
+        TraktWatchlistPush();
+    }
+
+    NSMutableArray *stamps = [NSMutableArray array];
+    for (NSString *k in [NSArray arrayWithObjects:@"movies", @"shows", nil]) {
+        id b = [act objectForKey:k];
+        id v = [b isKindOfClass:[NSDictionary class]] ? [b objectForKey:@"watchlisted_at"] : nil;
+        [stamps addObject:([v isKindOfClass:[NSString class]] ? v : @"-")];
+    }
+    NSString *key = [stamps componentsJoinedByString:@"|"];
+    if ([key isEqualToString:[st objectForKey:@"wlKey"]]) return;
+
+    NSDictionary *list = TraktWatchlist();
+    if (!list) return;
+    NSDictionary *pending = [st objectForKey:@"wlPush"];
+    NSUInteger changed = 0;
+    for (NSDictionary *e in AllWatchlistEntries()) {
+        NSString *t = [e objectForKey:@"tconst"];
+        if ([[e objectForKey:@"source"] isEqualToString:@"trakt"] && ![list objectForKey:t] && ![pending objectForKey:t]) {
+            SetWatchlistEntry(t, nil);
+            changed++;
+        }
+    }
+    NSMutableArray *fresh = [NSMutableArray array];
+    for (NSString *t in list) {
+        if ([pending objectForKey:t]) continue;
+        NSDictionary *have = WatchlistEntry(t);
+        if (have) {
+            if (![[have objectForKey:@"source"] isEqualToString:@"trakt"]) {
+                NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:have];
+                [m setObject:@"trakt" forKey:@"source"];
+                SetWatchlistEntry(t, m);
+            }
+            continue;
+        }
+        [fresh addObject:t];
+    }
+    [fresh sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        NSString *x = [[list objectForKey:a] objectForKey:@"added"], *y = [[list objectForKey:b] objectForKey:@"added"];
+        return [(y ? y : @"") compare:(x ? x : @"")];
+    }];
+    if ([fresh count] && changed) RefreshAppWatchlist();
+
+    for (NSString *t in fresh) {
+        NSDictionary *p = [list objectForKey:t];
+        NSDictionary *rated = RatingEntry(t);
+        NSMutableDictionary *e = rated ? [NSMutableDictionary dictionaryWithDictionary:rated]
+                                       : TraktMediaEntry([p objectForKey:@"media"], [[p objectForKey:@"movie"] boolValue], t);
+        [e removeObjectsForKeys:[NSArray arrayWithObjects:@"user_rating", @"rating_date", nil]];
+        [e setObject:t forKey:@"tconst"];
+        NSTimeInterval added = SimklEpoch([p objectForKey:@"added"]);
+        [e setObject:[NSNumber numberWithDouble:(added > 0 ? added : [[NSDate date] timeIntervalSince1970])] forKey:@"added"];
+        [e setObject:@"trakt" forKey:@"source"];
+        if (!WatchlistEntry(t)) SetWatchlistEntry(t, e);
+        changed++;
+    }
+    if (changed) RefreshAppWatchlist();
+    [st setObject:key forKey:@"wlKey"];
+    TraktSaveState();
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"trakt-watchlist", @"event", ProbeISO8601(), @"ts",
+               [NSNumber numberWithUnsignedInteger:[list count]], @"watchlist",
+               [NSNumber numberWithUnsignedInteger:changed], @"changed", nil]);
+}
+
+#pragma mark Trakt history (Your Check-Ins)
+
+static void TraktHistoryPush(void) {
+    NSMutableDictionary *st = TraktState();
+    NSArray *push = [st objectForKey:@"hPush"];
+    if (![push count]) return;
+    NSMutableDictionary *body = [NSMutableDictionary dictionary];
+    for (NSDictionary *p in push) {
+        NSString *bucket = [p objectForKey:@"bucket"];
+        NSMutableArray *list = [body objectForKey:bucket];
+        if (!list) { list = [NSMutableArray array]; [body setObject:list forKey:bucket]; }
+        [list addObject:[p objectForKey:@"item"]];
+    }
+    NSInteger status = 0;
+    TraktAPI(@"POST", @"/sync/history", body, &status);
+    if (status >= 200 && status < 300) {
+        [st removeObjectForKey:@"hPush"];
+        [st removeObjectForKey:@"hKey"];   // pull the history again, now with these in it
+        TraktSaveState();
+    }
+}
+
+// Check In on a film or an episode: watched now. A whole series is not marked,
+// since Trakt would mark every episode of it.
+static void TraktMarkWatched(NSString *tconst, NSString *type) {
+    if (!TraktOn()) return;
+    NSString *when = SimklISONow();
+    NSDictionary *entry = nil;
+    NSString *bucket = nil;
+    if ([tconst hasPrefix:@"tt97"]) {
+        NSString *ref = nil;
+        @synchronized([NSMutableDictionary class]) { ref = [[[EpisodeRefsLocked() objectForKey:tconst] retain] autorelease]; }
+        NSArray *p = [ref componentsSeparatedByString:@"/"];
+        if ([p count] != 3) return;
+        bucket = @"shows";
+        NSDictionary *ep = [NSDictionary dictionaryWithObjectsAndKeys:
+                            [NSNumber numberWithInteger:[[p objectAtIndex:2] integerValue]], @"number",
+                            when, @"watched_at", nil];
+        NSDictionary *season = [NSDictionary dictionaryWithObjectsAndKeys:
+                                [NSNumber numberWithInteger:[[p objectAtIndex:1] integerValue]], @"number",
+                                [NSArray arrayWithObject:ep], @"episodes", nil];
+        NSDictionary *showItem = [NSDictionary dictionaryWithObjectsAndKeys:
+                                  [NSDictionary dictionaryWithObject:[p objectAtIndex:0] forKey:@"tmdb"], @"ids",
+                                  [NSArray arrayWithObject:season], @"seasons", nil];
+        entry = [NSDictionary dictionaryWithObjectsAndKeys:bucket, @"bucket", showItem, @"item", nil];
+    } else {
+        bucket = SimklBucket(tconst, type);
+        if (![bucket isEqualToString:@"movies"] || !SimklIds(tconst)) return;
+        entry = [NSDictionary dictionaryWithObjectsAndKeys:
+                 bucket, @"bucket",
+                 [NSDictionary dictionaryWithObjectsAndKeys:SimklIds(tconst), @"ids", when, @"watched_at", nil], @"item", nil];
+    }
+    dispatch_async(TraktQueue(), ^{
+        NSMutableDictionary *st = TraktState();
+        NSMutableArray *push = [NSMutableArray arrayWithArray:
+                                ([st objectForKey:@"hPush"] ? [st objectForKey:@"hPush"] : [NSArray array])];
+        [push addObject:entry];
+        [st setObject:push forKey:@"hPush"];
+        TraktSaveState();
+        if (TraktAccessToken()) {
+            @try { TraktHistoryPush(); TraktSync(); }
+            @catch (NSException *e) { LogException(@"trakt", e); }
+        }
+    });
+}
+
+// Rebuilds Your Check-Ins from Trakt when last_activities moved: the latest
+// watched films and the latest watched episode of each series, up to 100.
+// Check-ins made here that Trakt does not have yet stay on top.
+static void TraktHistoryPull(NSDictionary *act) {
+    NSMutableDictionary *st = TraktState();
+    NSMutableArray *stamps = [NSMutableArray array];
+    for (NSString *k in [NSArray arrayWithObjects:@"movies", @"episodes", nil]) {
+        id b = [act objectForKey:k];
+        id v = [b isKindOfClass:[NSDictionary class]] ? [b objectForKey:@"watched_at"] : nil;
+        [stamps addObject:([v isKindOfClass:[NSString class]] ? v : @"-")];
+    }
+    NSString *key = [stamps componentsJoinedByString:@"|"];
+    if ([key isEqualToString:[st objectForKey:@"hKey"]] && ![[st objectForKey:@"hPush"] count]) return;
+
+    NSArray *movies = TraktPages(@"/sync/history/movies?extended=full", 100, 100);
+    if (!movies) return;
+    NSArray *episodes = TraktPages(@"/sync/history/episodes?extended=full", 100, 100);
+    if (!episodes) return;
+
+    NSMutableArray *watched = [NSMutableArray array];
+    NSMutableDictionary *latest = [NSMutableDictionary dictionary];   // tconst -> later watched_at
+    for (id item in movies) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        id m = [item objectForKey:@"movie"];
+        id ids = [m isKindOfClass:[NSDictionary class]] ? [m objectForKey:@"ids"] : nil;
+        id when = [item objectForKey:@"watched_at"];
+        if (![ids isKindOfClass:[NSDictionary class]] || ![when isKindOfClass:[NSString class]]) continue;
+        NSString *imdb = SimklString([ids objectForKey:@"imdb"]);
+        NSString *tmdb = SimklString([ids objectForKey:@"tmdb"]);
+        NSString *tconst = [imdb hasPrefix:@"tt"] ? imdb : (tmdb ? SyntheticTconst(@"movie", tmdb) : nil);
+        if (![tconst length]) continue;
+        NSDictionary *prev = [latest objectForKey:tconst];
+        if (prev && [[prev objectForKey:@"when"] compare:when] != NSOrderedAscending) continue;
+        latest[tconst] = @{@"when": when};
+        [watched addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                            m, @"media", @YES, @"movie", tconst, @"tconst", when, @"when", nil]];
+    }
+    [latest removeAllObjects];
+    for (id item in episodes) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        id show = [item objectForKey:@"show"];
+        id ep = [item objectForKey:@"episode"];
+        id ids = [show isKindOfClass:[NSDictionary class]] ? [show objectForKey:@"ids"] : nil;
+        id when = [item objectForKey:@"watched_at"];
+        if (![ids isKindOfClass:[NSDictionary class]] || ![ep isKindOfClass:[NSDictionary class]] ||
+            ![when isKindOfClass:[NSString class]]) continue;
+        NSString *imdb = SimklString([ids objectForKey:@"imdb"]);
+        NSString *tmdb = SimklString([ids objectForKey:@"tmdb"]);
+        NSString *tconst = [imdb hasPrefix:@"tt"] ? imdb : (tmdb ? SyntheticTconst(@"tv", tmdb) : nil);
+        if (![tconst length]) continue;
+        NSDictionary *prev = [latest objectForKey:tconst];
+        if (prev && [[prev objectForKey:@"when"] compare:when] != NSOrderedAscending) continue;
+        NSInteger season = [[ep objectForKey:@"season"] integerValue];
+        NSInteger number = [[ep objectForKey:@"number"] integerValue];
+        latest[tconst] = @{@"when": when};
+        [watched addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                            show, @"media", @NO, @"movie", tconst, @"tconst", when, @"when",
+                            [NSNumber numberWithInteger:season], @"season",
+                            [NSNumber numberWithInteger:number], @"episode", nil]];
+    }
+    [watched sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [[b objectForKey:@"when"] compare:[a objectForKey:@"when"]];
+    }];
+
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableDictionary *known = [NSMutableDictionary dictionary];
+    for (NSDictionary *e in AllCheckins()) {
+        if ([e objectForKey:@"tconst"] && ![known objectForKey:[e objectForKey:@"tconst"]])
+            [known setObject:e forKey:[e objectForKey:@"tconst"]];
+    }
+    for (NSDictionary *w in watched) {
+        if ([out count] >= 100) break;
+        NSString *tconst = [w objectForKey:@"tconst"];
+        BOOL movie = [[w objectForKey:@"movie"] boolValue];
+        NSDictionary *base = [known objectForKey:tconst];
+        if (!base) base = RatingEntry(tconst);
+        if (!base) base = WatchlistEntry(tconst);
+        NSMutableDictionary *e = base ? [NSMutableDictionary dictionaryWithDictionary:base]
+                                      : TraktMediaEntry([w objectForKey:@"media"], movie, tconst);
+        [e removeObjectsForKeys:[NSArray arrayWithObjects:@"user_rating", @"rating_date", @"source", @"episode", nil]];
+        [e setObject:tconst forKey:@"tconst"];
+        if (!movie) {
+            [e setObject:[NSString stringWithFormat:@"S%ld E%ld",
+                          (long)[[w objectForKey:@"season"] integerValue],
+                          (long)[[w objectForKey:@"episode"] integerValue]] forKey:@"episode"];
+        }
+        [e setObject:[NSNumber numberWithDouble:SimklEpoch([w objectForKey:@"when"])] forKey:@"added"];
+        [e setObject:@"trakt" forKey:@"source"];
+        [out addObject:e];
+    }
+    if ([[st objectForKey:@"hPush"] count]) {
+        NSMutableArray *mine = [NSMutableArray array];
+        for (NSDictionary *e in AllCheckins()) if ([[e objectForKey:@"source"] isEqualToString:@"app"]) [mine addObject:e];
+        [out replaceObjectsInRange:NSMakeRange(0, 0) withObjectsFromArray:mine];
+    }
+    SetCheckins(out);
+    [st setObject:key forKey:@"hKey"];
+    TraktSaveState();
+    ProbeEmit([NSDictionary dictionaryWithObjectsAndKeys:@"trakt-history", @"event", ProbeISO8601(), @"ts",
+               [NSNumber numberWithUnsignedInteger:[watched count]], @"watched",
+               [NSNumber numberWithUnsignedInteger:[out count]], @"kept", nil]);
+}
+
+static void TraktSync(void) {
+    if (!TraktOn() || !TraktAccessToken()) return;
+    @try {
+        TraktQueueLocalRatings();
+        TraktPush();
+        TraktWatchlistPush();
+        TraktHistoryPush();
+        NSInteger status = 0;
+        id act = TraktAPI(@"GET", @"/sync/last_activities", nil, &status);
+        if (![act isKindOfClass:[NSDictionary class]]) return;
+        BeginStoreBatch();
+        @try {
+            TraktRatingsPull(act);
+            TraktWatchlistPull(act);
+            TraktHistoryPull(act);
+        } @finally { EndStoreBatch(); }
+    }
+    @catch (NSException *e) { LogException(@"trakt", e); }
+}
+
+// Called by the watchlist routes after the store changed.
+static void TraktWatchlistChanged(NSString *tconst, NSString *type, BOOL add) {
+    if (!TraktOn()) return;
+    NSString *bucket = SimklBucket(tconst, type);
+    if (!bucket || !SimklIds(tconst)) return;
+    NSString *t = [[tconst copy] autorelease];
+    dispatch_async(TraktQueue(), ^{
+        NSMutableDictionary *st = TraktState();
+        NSMutableDictionary *push = [NSMutableDictionary dictionaryWithDictionary:
+                                     ([st objectForKey:@"wlPush"] ? [st objectForKey:@"wlPush"] : [NSDictionary dictionary])];
+        [push setObject:[NSDictionary dictionaryWithObjectsAndKeys:bucket, @"bucket",
+                         [NSNumber numberWithBool:add], @"add", nil] forKey:t];
+        [st setObject:push forKey:@"wlPush"];
+        TraktSaveState();
+        if (TraktAccessToken()) {
+            @try { TraktWatchlistPush(); }
+            @catch (NSException *e) { LogException(@"trakt", e); }
+        }
+    });
+}
+
+// Called by the rating route after the store changed: queue the change and
+// send it now if signed in. rating 0 = removed.
+static void TraktRatingChanged(NSString *tconst, NSString *type, NSInteger rating) {
+    if (!TraktOn()) return;
+    NSString *bucket = SimklBucket(tconst, type);
+    if (!bucket || !SimklIds(tconst)) return;
+    NSString *t = [[tconst copy] autorelease];
+    dispatch_async(TraktQueue(), ^{
+        NSMutableDictionary *st = TraktState();
+        NSMutableDictionary *push = [NSMutableDictionary dictionaryWithDictionary:
+                                     ([st objectForKey:@"push"] ? [st objectForKey:@"push"] : [NSDictionary dictionary])];
+        [push setObject:[NSDictionary dictionaryWithObjectsAndKeys:bucket, @"bucket",
+                         [NSNumber numberWithInteger:rating], @"rating", nil] forKey:t];
+        [st setObject:push forKey:@"push"];
+        TraktSaveState();
+        if (TraktAccessToken()) {
+            @try { TraktPush(); }
+            @catch (NSException *e) { LogException(@"trakt", e); }
+        }
+    });
+}
+
+// Launch, and the app's own Sign In: sync when connected, ask for a code when
+// not. With Sync set to anything else, a leftover connection is revoked and its
+// imported ratings and watchlist titles leave the device.
+static void TraktStart(BOOL fromSignIn) {
+    dispatch_async(TraktQueue(), ^{
+        @autoreleasepool {
+            if (!TraktOn()) {
+                if (fromSignIn || ![[NSFileManager defaultManager] fileExistsAtPath:TraktStatePath()]) return;
+                NSString *token = [TraktState() objectForKey:@"access"];
+                if (![token length]) token = [TraktState() objectForKey:@"refresh"];
+                NSString *cid = TraktClientID();
+                if ([token length] && [cid length]) {
+                    NSMutableDictionary *b = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                              token, @"token", cid, @"client_id", nil];
+                    NSString *secret = TraktClientSecret();
+                    if ([secret length]) [b setObject:secret forKey:@"client_secret"];
+                    TraktSend(@"POST", @"/oauth/revoke", NO, b, nil, NULL);
+                }
+                for (NSDictionary *e in AllRatingEntries()) {
+                    if ([[e objectForKey:@"source"] isEqualToString:@"trakt"]) SetRatingEntry([e objectForKey:@"tconst"], nil);
+                }
+                for (NSDictionary *e in AllWatchlistEntries()) {
+                    if ([[e objectForKey:@"source"] isEqualToString:@"trakt"]) SetWatchlistEntry([e objectForKey:@"tconst"], nil);
+                }
+                NSMutableArray *mine = [NSMutableArray array];
+                for (NSDictionary *e in AllCheckins()) if (![[e objectForKey:@"source"] isEqualToString:@"trakt"]) [mine addObject:e];
+                SetCheckins(mine);
+                [TraktState() removeAllObjects];
+                [[NSFileManager defaultManager] removeItemAtPath:TraktStatePath() error:NULL];
+                return;
+            }
+            if ([[TraktState() objectForKey:@"refresh"] length]) {
+                if (!fromSignIn) TraktSync();
+            } else {
+                TraktSignIn();
+            }
+        }
+    });
+}
+
 // A run-loop callback is only delivered in a mode the client thread runs; default
 // and common cover a page at rest as well as one being scrolled.
 static NSArray *DeliveryModes(void) {
@@ -7282,7 +8823,9 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     BOOL cold = ![known count];
     if (cold) body = EmptyArchivedHomeRows(body);
     body = InjectWideReleases(body, known, &live);
-    body = InjectTrailers(body, HomeHeroForAnswer(), &hero);
+    NSArray *heroVideos = HomeHeroForAnswer();
+    BOOL heroOld = ([heroVideos count] && !HeroHasTrailersChecked(heroVideos));
+    body = InjectTrailers(body, heroVideos, &hero);
     if (!body) body = [NSData data];
     if (!ctype) ctype = @"application/json";
 
@@ -7293,6 +8836,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
                      [NSNumber numberWithUnsignedInteger:[body length]], @"served_bytes",
                      [NSNumber numberWithInteger:live], @"wide_releases",
                      [NSNumber numberWithInteger:hero], @"hero_videos",
+                     [NSNumber numberWithInteger:HeroTrailerCount(heroVideos)], @"hero_trailers",
                      (source ? source : @"fixture"), @"home_source",
                      [NSNumber numberWithInteger:homeAge], @"home_age_s",
                      nil]);
@@ -7305,11 +8849,14 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     // lands at the back of the same serial queue, so the search, title pages and
     // posters the app asked for first are served first.
     // A cache without a hero is one written before 4.39: fresh by age, but it
-    // cannot draw the top, so it is refreshed like a stale one.
+    // cannot draw the top, so it is refreshed like a stale one. A hero without
+    // the trailersChecked marker is one written before the top had trailers:
+    // it draws, but its play button has no encodings, so the refresh also
+    // reloads the page once the new hero is in.
     if (!gHomeRefreshQueued &&
-        (homeAge < 0 || homeAge > kHomeMaxAgeS || ![HomeHeroForAnswer() count])) {
+        (homeAge < 0 || homeAge > kHomeMaxAgeS || ![heroVideos count] || heroOld)) {
         gHomeRefreshQueued = YES;
-        gHomeReloadWhenFresh = cold;
+        gHomeReloadWhenFresh = (cold || heroOld);
         [self queueHomeRefresh];
     }
 }
@@ -7332,8 +8879,10 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     // route asks first pays for it — and it is the cheap half of this refresh
     // (one list request plus ids, ~5 s measured, against a dozen for the wide
     // releases), so it is written as soon as it is ready instead of waiting
-    // behind the box-office lookups.
-    NSArray *hero = HeroVideosFrom(UpcomingMovies());
+    // behind the box-office lookups. The trailer encodings add one primaryVideos
+    // request per film whose title page is not already in the cache; that is
+    // what makes the hero's play button play.
+    NSArray *hero = HeroVideosFrom(UpcomingMovies(), YES);
     if ([hero count]) {
         NSTimeInterval now = (NSTimeInterval)time(NULL);
         HomeCacheSet(gHomeList, hero, now, @"refresh");
@@ -7354,6 +8903,7 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
                @"home_refresh", @"event",
                [NSNumber numberWithUnsignedInteger:[live count]], @"count",
                [NSNumber numberWithUnsignedInteger:[hero count]], @"hero",
+               [NSNumber numberWithInteger:HeroTrailerCount(hero)], @"hero_trailers",
                [NSNumber numberWithInteger:ms], @"ms",
                ProbeISO8601(), @"ts",
                [NSNumber numberWithInt:(int)getpid()], @"pid",
@@ -7418,6 +8968,23 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     }
     NSString *source = @"suggests-live";
     NSString *ctype = @"application/javascript";
+    BOOL servedTmdb = NO;
+
+    if (!body) {
+        // The suggestion host is the one thing search cannot live without: when
+        // it does not answer, TMDB answers in its place rather than leaving the
+        // search screen at the archived fixture's four titles.
+        NSInteger tstatus = 0;
+        NSString *tctype = nil;
+        NSString *troute = nil;
+        body = TmdbSuggests(request, &tstatus, &tctype, &troute);
+        if (body) {
+            status = tstatus;
+            ctype = tctype ? tctype : @"application/javascript";
+            source = @"suggests-tmdb";
+            servedTmdb = YES;
+        }
+    }
 
     if (!body) {
         // Fallback. Reset status so a failed live attempt cannot leak its 0/403
@@ -7429,6 +8996,12 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         status = fstatus;
         ctype = fctype ? fctype : @"application/javascript";
         source = [NSString stringWithFormat:@"suggests-fixture(%@)", err ? err : @"no body"];
+    }
+    if (servedTmdb) {
+        // Same seed cache the live host fills: search results are about to be
+        // tapped, and those taps should not need the network.
+        CacheSuggestionBody(body);
+        SaveTitleCacheToDisk(NO);
     }
 
     body = RewriteImageHosts(body);
@@ -7547,7 +9120,10 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
     // id). Resolve it once; the page is still answered under the id it asked for.
     NSString *asked = tconst;
     NSString *real = tconst ? RealTconstFor(tconst) : nil;
-    NSDictionary *info = real ? FetchTitleInfo(real, &liveStatus, &liveErr) : nil;
+    // A synthetic id with no IMDb id of its own still opens: TMDB answers by
+    // the id inside it, so the page is built under the id the app asked for.
+    NSString *key = [real length] ? real : tconst;
+    NSDictionary *info = key ? FetchTitleInfo(key, &liveStatus, &liveErr) : nil;
     if (info && real && ![real isEqualToString:asked]) {
         NSMutableDictionary *m = [[info mutableCopy] autorelease];
         [m setObject:asked forKey:@"tconst"];
@@ -7582,6 +9158,28 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
             SaveTitleCacheToDisk(YES);
         } else if (tmdbErr) {
             liveErr = tmdbErr;
+        }
+    }
+
+    // The trailer URLs are signed for about a day: renew them before building
+    // the page, keeping the old entry (and the rest of the data) untouched.
+    if (info && TrailerExpired(info)) {
+        NSString *vt = [info objectForKey:@"realTconst"];
+        if (![vt isKindOfClass:[NSString class]] || ![vt length]) vt = tconst;
+        if ([vt isKindOfClass:[NSString class]] && [vt hasPrefix:@"tt"] && [vt length] != 12) {
+            NSString *verr = nil;
+            NSDictionary *vmeta = FetchImdbVideos(vt, &verr);
+            if ([vmeta count]) {
+                NSMutableDictionary *merged = [[info mutableCopy] autorelease];
+                [merged addEntriesFromDictionary:vmeta];
+                info = merged;
+                [gTitleInfoLock lock];
+                [gTitleInfo setObject:merged forKey:tconst];
+                [gTitleInfoLock unlock];
+                SaveTitleCacheToDisk(YES);
+            } else if (verr) {
+                liveErr = verr;
+            }
         }
     }
 
@@ -7621,9 +9219,12 @@ static BOOL IsTitleDataRoute(NSURLRequest *request) {
         if ([plot isKindOfClass:[NSString class]]) {
             [extra setObject:[NSNumber numberWithUnsignedInteger:[plot length]] forKey:@"plot_len"];
         }
-        if ([info objectForKey:@"overview"]) [extra setObject:@"overview" forKey:@"plot_source"];
-        else if ([info objectForKey:@"plot"]) [extra setObject:@"omdb" forKey:@"plot_source"];
+        if ([info objectForKey:@"overview"]) [extra setObject:@"tmdb" forKey:@"plot_source"];
+        else if ([info objectForKey:@"plot"]) [extra setObject:@"live" forKey:@"plot_source"];
         if ([info objectForKey:@"backdrop"]) [extra setObject:@"backdrop" forKey:@"hero_image"];
+        id pv = [info objectForKey:@"primaryVideos"];
+        if ([pv isKindOfClass:[NSArray class]] && [pv count])
+            [extra setObject:[NSNumber numberWithUnsignedInteger:[pv count]] forKey:@"primary_videos"];
     }
     if (liveErr) [extra setObject:liveErr forKey:@"live_error"];
     ProbeLogRequest(request, @"serve", extra);
@@ -7742,6 +9343,260 @@ static void PurgeStaleAppConfig(void) {
     [sig writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
 
+// --- first launch: the one key the tweak needs --------------------------------
+// The App Store app opens with no keys and no way to know it needs one, so the
+// first launch asks for TMDB's key, checks it against TMDB, and saves it to
+// the same com.imdbrevival.settings domain the Settings pane edits. Nothing
+// else is asked for: IMDb's ratings and Metascore need no key now. "Later"
+// leaves it for Settings; once dismissed, the wizard does not come back.
+static void SettingStore(NSString *name, id value) {
+    if (![name length]) return;
+    NSString *path = @"/var/mobile/Library/Preferences/com.imdbrevival.settings.plist";
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    NSData *raw = [NSData dataWithContentsOfFile:path];
+    if ([raw length]) {
+        id root = [NSPropertyListSerialization propertyListWithData:raw
+                                                           options:NSPropertyListMutableContainersAndLeaves
+                                                            format:NULL
+                                                             error:NULL];
+        if ([root isKindOfClass:[NSMutableDictionary class]]) d = root;
+    }
+    if (value) [d setObject:value forKey:name];
+    else [d removeObjectForKey:name];
+    [d writeToFile:path atomically:YES];
+    // Also through cfprefsd, so the Settings pane and this direct write never
+    // disagree; APIKey() and the app's own defaults are the third copy, for a
+    // sandbox that cannot reach the preferences file at all.
+    CFPreferencesSetAppValue((CFStringRef)name, (CFPropertyListRef)value, CFSTR("com.imdbrevival.settings"));
+    CFPreferencesAppSynchronize(CFSTR("com.imdbrevival.settings"));
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (value) [ud setObject:value forKey:name];
+    else [ud removeObjectForKey:name];
+    [ud synchronize];
+    if (gKeys) { [gKeys release]; gKeys = nil; }
+}
+
+// 200 = the key works, 401/403 = TMDB refused it, 0 = no answer. Runs on a
+// background thread (blocking on the network).
+static NSInteger TmdbValidateKey(NSString *key) {
+    if (![key length]) return 0;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[NSString stringWithFormat:
+            @"https://api.themoviedb.org/3/configuration?api_key=%@", SuggEscape(key)]]];
+    [req setTimeoutInterval:10.0];
+    [req setValue:@"IMDb Revival/1.9" forHTTPHeaderField:@"User-Agent"];
+    NSInteger status = 0;
+    NSString *err = nil;
+    SendHTTPS(req, &status, NULL, &err);
+    return status;
+}
+
+enum {
+    IMDBSetupAsk = 0,
+    IMDBSetupChecking,
+    IMDBSetupBadKey,
+    IMDBSetupNoAnswer,
+    IMDBSetupSaved
+};
+
+@interface IMDBSetupWizard : NSObject <UIAlertViewDelegate> {
+    NSString *pendingKey;
+    NSInteger stage;
+    BOOL started;
+}
++ (IMDBSetupWizard *)shared;
+- (void)start;
+@end
+
+static IMDBSetupWizard *gSetupWizard = nil;
+static UIAlertView *gSetupAlert = nil;
+static UIAlertView *gSetupChecking = nil;
+
+@implementation IMDBSetupWizard
+
++ (IMDBSetupWizard *)shared {
+    if (!gSetupWizard) gSetupWizard = [[IMDBSetupWizard alloc] init];
+    return gSetupWizard;
+}
+
+- (void)dealloc {
+    [pendingKey release];
+    [super dealloc];
+}
+
+- (void)dismissCurrent {
+    UIAlertView *old = gSetupAlert;
+    UIAlertView *checking = gSetupChecking;
+    gSetupAlert = nil;
+    gSetupChecking = nil;
+    if (old) {
+        [old setDelegate:nil];
+        [old dismissWithClickedButtonIndex:0 animated:NO];
+    }
+    if (checking) {
+        [checking setDelegate:nil];
+        [checking dismissWithClickedButtonIndex:0 animated:NO];
+    }
+}
+
+// Past the wizard: start the sync service exactly as the launch did before,
+// and redraw the home screen if a key has just arrived.
+- (void)finish:(BOOL)reload {
+    [self dismissCurrent];
+    [pendingKey release];
+    pendingKey = nil;
+    SimklStart(NO);
+    TraktStart(NO);
+    if (reload) ReloadHomeScreen();
+}
+
+- (void)showAsk {
+    stage = IMDBSetupAsk;
+    [self dismissCurrent];
+    UIAlertView *a = [[UIAlertView alloc] initWithTitle:@"IMDb Revival setup"
+        message:@"Paste your free TMDB API key. Get one at themoviedb.org/settings/api "
+                 @"(API key, v3 auth). You can also add it later in Settings > IMDb Revival."
+       delegate:self cancelButtonTitle:@"Later" otherButtonTitles:@"Save", nil];
+    if ([a respondsToSelector:@selector(setAlertViewStyle:)])
+        a.alertViewStyle = UIAlertViewStylePlainTextInput;
+    UITextField *f = nil;
+    if ([a respondsToSelector:@selector(textFieldAtIndex:)]) f = [a textFieldAtIndex:0];
+    if (!f && [a respondsToSelector:@selector(addTextFieldWithPlaceholder:)]) {
+        [a performSelector:@selector(addTextFieldWithPlaceholder:) withObject:@"TMDB API key"];
+    }
+    if (f) {
+        f.placeholder = @"TMDB API key";
+        f.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        f.autocorrectionType = UITextAutocorrectionTypeNo;
+        f.keyboardType = UIKeyboardTypeASCIICapable;
+    }
+    gSetupAlert = a;
+    [a show];
+    [a release];
+}
+
+- (void)showAlert:(NSString *)title message:(NSString *)message stage:(NSInteger)s {
+    stage = s;
+    [self dismissCurrent];
+    UIAlertView *a = [[UIAlertView alloc] initWithTitle:title message:message
+       delegate:self cancelButtonTitle:(s == IMDBSetupSaved ? @"OK" : @"Later")
+       otherButtonTitles:(s == IMDBSetupSaved ? nil : @"Try again"), nil];
+    gSetupAlert = a;
+    [a show];
+    [a release];
+}
+
+- (void)start {
+    if (started) return;
+    started = YES;
+    if ([APIKey(@"TMDBAPIKey") length]) {
+        // No wizard: the key is there; start the sync services at once so the
+        // launch schedule is the same as before the wizard existed.
+        SimklStart(NO);
+        TraktStart(NO);
+        return;
+    }
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"SetupDismissed"]) {
+        SimklStart(NO);
+        TraktStart(NO);
+        return;
+    }
+    [self showAsk];
+}
+
+- (void)validate:(NSString *)key {
+    [self dismissCurrent];
+    stage = IMDBSetupChecking;
+    UIAlertView *checking = [[UIAlertView alloc] initWithTitle:@"Checking TMDB key…"
+                                                       message:nil
+                                                      delegate:nil
+                                             cancelButtonTitle:nil
+                                             otherButtonTitles:nil];
+    gSetupChecking = checking;
+    [checking show];
+    [checking release];
+
+    NSString *k = [key copy];
+    dispatch_async(BackgroundQueue(), ^{
+        @autoreleasepool {
+            NSInteger status = TmdbValidateKey(k);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [k release];
+                if (gSetupChecking) {
+                    UIAlertView *c = gSetupChecking;
+                    gSetupChecking = nil;
+                    [c setDelegate:nil];
+                    [c dismissWithClickedButtonIndex:0 animated:NO];
+                }
+                if (status == 200) {
+                    SettingStore(@"TMDBAPIKey", pendingKey);
+                    [self showAlert:@"TMDB connected"
+                            message:@"IMDb Revival is ready. If a page still looks empty, "
+                                     @"fully close IMDb and open it again."
+                              stage:IMDBSetupSaved];
+                } else if (status == 401 || status == 403) {
+                    [self showAlert:@"TMDB didn't accept that key"
+                            message:@"Check that you copied the API key (v3 auth) from "
+                                     @"themoviedb.org/settings/api."
+                              stage:IMDBSetupBadKey];
+                } else {
+                    [self showAlert:@"Couldn't reach TMDB"
+                            message:@"Check this device's internet connection, then try again."
+                              stage:IMDBSetupNoAnswer];
+                }
+            });
+        }
+    });
+}
+
+- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)index {
+    // The system is dismissing this alert as the handler runs; forget it so
+    // showing the next one never dismisses it a second time.
+    if (alertView == gSetupAlert) gSetupAlert = nil;
+    if (stage == IMDBSetupSaved) {
+        [self finish:YES];
+        return;
+    }
+    if (stage == IMDBSetupAsk) {
+        if (index == 0) {
+            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"SetupDismissed"];
+            [[NSUserDefaults standardUserDefaults] synchronize];
+            [self finish:NO];
+            return;
+        }
+        NSString *text = nil;
+        if ([alertView respondsToSelector:@selector(textFieldAtIndex:)]) {
+            UITextField *f = [alertView textFieldAtIndex:0];
+            text = [f text];
+        }
+        text = [(text ? text : @"") stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([text length] < 10) {
+            [self showAlert:@"That key looks too short"
+                    message:@"Paste the API key (v3 auth) from themoviedb.org/settings/api."
+                      stage:IMDBSetupBadKey];
+            return;
+        }
+        [pendingKey release];
+        pendingKey = [text copy];
+        [self validate:text];
+        return;
+    }
+    if (index == 0) {
+        // Later / OK on a bad-key alert.
+        if (stage == IMDBSetupBadKey || stage == IMDBSetupNoAnswer) {
+            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"SetupDismissed"];
+            [[NSUserDefaults standardUserDefaults] synchronize];
+        }
+        [self finish:NO];
+        return;
+    }
+    // Try again: ask for the key again.
+    [self showAsk];
+}
+
+@end
+
 %ctor {
     ProbeInit();
     NSSetUncaughtExceptionHandler(&IMDBUncaughtHandler);
@@ -7788,7 +9643,7 @@ static void PurgeStaleAppConfig(void) {
         }
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        SimklStart(NO);
+        [[IMDBSetupWizard shared] start];
     });
 
     if (access([kLiveTestMark UTF8String], F_OK) == 0) {
@@ -8566,7 +10421,7 @@ static id PlotValueFromHalves(id object, NSString *selectorName) {
 }
 %end
 
-// Metascore: OMDb has the score but not the critic count. Show the box on the
+// Metascore: IMDb's GraphQL has the score but not the critic count. Show the box on the
 // score alone, and while it draws, say "on Metacritic" instead of
 // "0 critic reviews".
 @interface NSObject (IMRevivalMetascore)
